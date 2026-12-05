@@ -1,0 +1,372 @@
+"""Tests for the child-agent runtime: delegation, runner, retries, tracing."""
+
+import asyncio
+import unittest
+
+from observability.tracing import MemorySpanSink, SpanExporter, set_default_exporter
+
+from muti_agent.agents import AgentRegistry
+from muti_agent.core import (
+    AgentDefinition,
+    DispatchRequest,
+    EventBus,
+    FunctionTool,
+    InMemoryArtifactStore,
+    LLMResponse,
+    Principal,
+    RuntimeConfig,
+    ScriptedLLM,
+    SharedState,
+    SubAgentResult,
+    ToolCall,
+    ToolContext,
+    ToolRegistry,
+    ToolResult,
+    Usage,
+)
+from muti_agent.core.config import Limits
+from muti_agent.runtime import (
+    Deadline,
+    ErrorKind,
+    NoopTracer,
+    ObservabilityTracer,
+    RetryingLLM,
+    SubAgentTool,
+    classify_exception,
+)
+from muti_agent.runtime.runner import ChildAgentRunner
+
+
+def _principal(roles=("developer",)) -> Principal:
+    return Principal(user_id="u-1", roles=frozenset(roles))
+
+
+def _agent(
+    name: str = "echoer",
+    *,
+    requires_mutation_evidence: bool = False,
+    acceptance_role: str = "read-only",
+) -> AgentDefinition:
+    return AgentDefinition(
+        name=name,
+        description="【何时调用】测试时调用。 【何时不调用】非测试时不要调用。",
+        system_prompt="你是测试子 Agent。",
+        tools=("echo", "fail"),
+        acceptance_role=acceptance_role,
+        requires_mutation_evidence=requires_mutation_evidence,
+    )
+
+
+async def _echo(arguments, context):
+    return ToolResult(content=f"echo:{arguments.get('q', '')}")
+
+
+async def _fail(arguments, context):
+    return ToolResult(content="boom", is_error=True)
+
+
+def _tool_registry() -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register(
+        FunctionTool(
+            name="echo",
+            description="echo",
+            parameters={
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+            },
+            handler=_echo,
+        )
+    )
+    registry.register(
+        FunctionTool(
+            name="fail",
+            description="fail",
+            parameters={"type": "object", "properties": {}},
+            handler=_fail,
+        )
+    )
+    return registry
+
+
+def _context(tracer=None, depth: int = 0) -> ToolContext:
+    return ToolContext(
+        principal=_principal(),
+        session_id="s-1",
+        trace_id="trace-test",
+        span_id=None,
+        depth=depth,
+        state=SharedState(),
+        store=InMemoryArtifactStore(),
+        events=EventBus(),
+        tracer=tracer or NoopTracer(),
+    )
+
+
+def _request(agent_name: str, **overrides) -> DispatchRequest:
+    data = {
+        "agent": agent_name,
+        "task_objective": "do it",
+        "expected_output": "text",
+        "trace_id": "trace-test",
+        "timeout_sec": 1.0,
+    }
+    data.update(overrides)
+    return DispatchRequest(**data)
+
+
+def _runner(
+    provider,
+    *,
+    config: RuntimeConfig | None = None,
+    tracer=None,
+    agent: AgentDefinition | None = None,
+    tools: ToolRegistry | None = None,
+):
+    agent = agent or _agent()
+    registry = AgentRegistry()
+    registry.register(agent)
+    runner = ChildAgentRunner(
+        llm=provider,
+        registry=registry,
+        tool_registry=tools or _tool_registry(),
+        config=config or RuntimeConfig(),
+        tracer=tracer or NoopTracer(),
+        events=EventBus(),
+        store=InMemoryArtifactStore(),
+        state=SharedState(),
+    )
+    return runner, agent
+
+
+class _EchoDispatcher:
+    async def run(self, request, *, principal, session_id):
+        return SubAgentResult.success(
+            "ok", trace_id=request.trace_id, agent=request.agent
+        )
+
+
+class _SleepDispatcher:
+    async def run(self, request, *, principal, session_id):
+        await asyncio.sleep(1.0)
+        return SubAgentResult.success("late")
+
+
+class DelegationTest(unittest.IsolatedAsyncioTestCase):
+    def _tool(self, *, config=None, dispatcher=None) -> SubAgentTool:
+        return SubAgentTool(
+            _agent(),
+            dispatcher or _EchoDispatcher(),
+            config or RuntimeConfig(),
+            EventBus(),
+            NoopTracer(),
+        )
+
+    async def test_depth_guard(self):
+        tool = self._tool(config=RuntimeConfig(limits=Limits(max_depth=0)))
+        result = await tool.dispatch(
+            task_objective="x",
+            expected_output="y",
+            context_summary="",
+            context=_context(depth=0),
+        )
+        self.assertEqual(result.error_code, "MAX_DEPTH_EXCEEDED")
+
+    async def test_missing_parameters(self):
+        result = await self._tool().dispatch(
+            task_objective="",
+            expected_output="",
+            context_summary="",
+            context=_context(),
+        )
+        self.assertEqual(result.error_code, "INVALID_REQUEST")
+
+    async def test_timeout(self):
+        tool = self._tool(
+            config=RuntimeConfig(limits=Limits(child_timeout_sec=0.02)),
+            dispatcher=_SleepDispatcher(),
+        )
+        result = await tool.dispatch(
+            task_objective="x",
+            expected_output="y",
+            context_summary="",
+            context=_context(),
+        )
+        self.assertEqual(result.error_code, "SUB_AGENT_TIMEOUT")
+        self.assertEqual(result.child_status, "timed_out")
+
+    async def test_expired_deadline(self):
+        result = await self._tool().dispatch(
+            task_objective="x",
+            expected_output="y",
+            context_summary="",
+            context=_context(),
+            deadline=Deadline.after(0),
+        )
+        self.assertEqual(result.error_code, "DEADLINE_EXCEEDED")
+
+
+class RunnerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_success_with_tool_call(self):
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c1", name="echo", arguments={"q": "x"}),
+                    ),
+                    usage=Usage(input_tokens=3, output_tokens=1),
+                ),
+                LLMResponse(
+                    content="done", usage=Usage(input_tokens=2, output_tokens=2)
+                ),
+            ]
+        )
+        runner, agent = _runner(provider)
+        result = await runner.run(
+            _request(agent.name), principal=_principal(), session_id="s-1"
+        )
+        self.assertTrue(result.is_success, result.summary)
+        self.assertEqual(result.summary, "done")
+        self.assertEqual(result.usage.turns, 2)
+        self.assertEqual(result.usage.tool_calls, 1)
+        self.assertEqual(result.usage.input_tokens, 5)
+        self.assertEqual(result.usage.output_tokens, 3)
+
+    async def test_requires_mutation_evidence(self):
+        agent = _agent(requires_mutation_evidence=True, acceptance_role="writer")
+        runner, _ = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="done")]), agent=agent
+        )
+        result = await runner.run(
+            _request(agent.name), principal=_principal(), session_id="s-1"
+        )
+        self.assertEqual(result.error_code, "NO_MUTATION_EVIDENCE")
+        self.assertEqual(result.child_status, "acceptance_failed")
+
+    async def test_structured_output_invalid(self):
+        runner, agent = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="not json")])
+        )
+        result = await runner.run(
+            _request(agent.name, output_schema={"type": "object"}),
+            principal=_principal(),
+            session_id="s-1",
+        )
+        self.assertEqual(result.error_code, "STRUCTURED_OUTPUT_FAILED")
+        self.assertEqual(result.child_status, "structured_output_failed")
+
+    async def test_runner_timeout(self):
+        class SlowProvider:
+            async def complete(
+                self, messages, *, tools=(), model=None, temperature=0.0
+            ):
+                await asyncio.sleep(1.0)
+                return LLMResponse(content="late")
+
+        runner, agent = _runner(
+            SlowProvider(),
+            config=RuntimeConfig(
+                limits=Limits(child_timeout_sec=0.02, max_retries=0)
+            ),
+        )
+        result = await runner.run(
+            _request(agent.name), principal=_principal(), session_id="s-1"
+        )
+        self.assertEqual(result.error_code, "SUB_AGENT_TIMEOUT")
+        self.assertEqual(result.child_status, "timed_out")
+
+    async def test_tool_error_marks_span_and_loop_recovers(self):
+        sink = MemorySpanSink()
+        exporter = SpanExporter(sink, flush_interval=0.01)
+        exporter.start()
+        set_default_exporter(exporter)
+        self.addCleanup(set_default_exporter, None)
+
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(ToolCall(id="c1", name="fail", arguments={}),),
+                ),
+                LLMResponse(content="recovered"),
+            ]
+        )
+        runner, agent = _runner(provider, tracer=ObservabilityTracer())
+        result = await runner.run(
+            _request(agent.name), principal=_principal(), session_id="s-1"
+        )
+        await exporter.aclose()
+
+        self.assertTrue(result.is_success, result.summary)
+        spans = {span.name: span for span in sink.spans}
+        self.assertEqual(spans["tool.fail"].status, "ERROR")
+        self.assertEqual(spans["child.run"].status, "OK")
+        self.assertEqual(
+            spans["tool.fail"].parent_span_id, spans["child.run"].span_id
+        )
+        self.assertEqual(
+            spans["llm.complete"].parent_span_id, spans["child.run"].span_id
+        )
+
+
+class _ProviderError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"status {status_code}")
+        self.status_code = status_code
+
+
+class _FlakyProvider:
+    def __init__(self, failures: int, error: Exception) -> None:
+        self.failures = failures
+        self.error = error
+        self.calls = 0
+
+    async def complete(self, messages, *, tools=(), model=None, temperature=0.0):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise self.error
+        return LLMResponse(content="ok")
+
+
+async def _no_sleep(delay: float) -> None:
+    return None
+
+
+class RetryTest(unittest.IsolatedAsyncioTestCase):
+    def test_error_classification(self):
+        self.assertEqual(classify_exception(_ProviderError(429)).kind, ErrorKind.QUOTA)
+        self.assertEqual(classify_exception(_ProviderError(503)).kind, ErrorKind.RETRY)
+        self.assertEqual(classify_exception(_ProviderError(400)).kind, ErrorKind.FATAL)
+        self.assertFalse(classify_exception(asyncio.CancelledError()).retryable)
+
+    async def test_retries_transient_then_succeeds(self):
+        provider = _FlakyProvider(2, _ProviderError(503))
+        llm = RetryingLLM(
+            provider, max_attempts=3, base_delay=0.0, sleep=_no_sleep
+        )
+        response = await llm.complete([])
+        self.assertEqual(response.content, "ok")
+        self.assertEqual(provider.calls, 3)
+
+    async def test_does_not_retry_fatal(self):
+        provider = _FlakyProvider(1, _ProviderError(400))
+        llm = RetryingLLM(
+            provider, max_attempts=3, base_delay=0.0, sleep=_no_sleep
+        )
+        with self.assertRaises(_ProviderError):
+            await llm.complete([])
+        self.assertEqual(provider.calls, 1)
+
+
+class DeadlineTest(unittest.TestCase):
+    def test_child_deadline_shortens_and_expiry(self):
+        deadline = Deadline.after(10)
+        child = deadline.child(1)
+        self.assertLess(child.remaining(), deadline.remaining())
+        self.assertTrue(Deadline.after(0).expired())
+
+
+if __name__ == "__main__":
+    unittest.main()
