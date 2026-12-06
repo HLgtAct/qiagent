@@ -19,6 +19,7 @@ from .storage import ArtifactStore
 class ToolResult:
     content: str
     is_error: bool = False
+    exit_code: int | None = None
 
 
 @dataclass

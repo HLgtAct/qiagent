@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from agent_memory.compaction import CompactionSettings
+from agent_memory.ledger import replay
 from agent_memory.provider import FauxProvider
 from agent_memory.session import SessionStore
 from muti_agent.core.llm import LLMResponse, ScriptedLLM
@@ -187,6 +188,140 @@ class CompactionPolicyTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("b" * 200, text)
             self.assertNotIn("a" * 200, text)
             self.assertEqual(patch.messages[0].content, "rules")
+
+    async def test_tool_metadata_is_extracted_into_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=CompactionSettings(),
+            )
+            call = ToolCall(
+                id="c1", name="bash", arguments={"command": "pytest -q"}
+            )
+            messages = (
+                ChatMessage(role="system", content="rules"),
+                ChatMessage(role="user", content="修测试"),
+                ChatMessage(role="assistant", content="", tool_calls=(call,)),
+                ChatMessage(
+                    role="tool",
+                    content="1 failed",
+                    tool_call_id="c1",
+                    name="bash",
+                    is_error=True,
+                    exit_code=1,
+                ),
+            )
+
+            await policy.prepare_next_turn(_snapshot(messages))
+
+            facts = {record.key: record.value for record in store.fact_records()}
+            self.assertEqual(facts.get("cmd:failed"), "pytest -q")
+            self.assertEqual(facts.get("test:unit.status"), "fail")
+
+    async def test_failed_file_tool_does_not_record_modification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=CompactionSettings(),
+            )
+            call = ToolCall(
+                id="c1",
+                name="edit",
+                arguments={"path": "src/a.py", "old": "x", "new": "y"},
+            )
+            messages = (
+                ChatMessage(role="system", content="rules"),
+                ChatMessage(role="user", content="改代码"),
+                ChatMessage(role="assistant", content="", tool_calls=(call,)),
+                ChatMessage(
+                    role="tool",
+                    content="old 片段不存在",
+                    tool_call_id="c1",
+                    name="edit",
+                    is_error=True,
+                ),
+            )
+
+            await policy.prepare_next_turn(_snapshot(messages))
+
+            self.assertFalse(
+                any(
+                    record.key == "file:modified"
+                    for record in store.fact_records()
+                )
+            )
+
+    async def test_dependency_manifest_write_records_deps_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=CompactionSettings(),
+            )
+            call = ToolCall(
+                id="c1",
+                name="write",
+                arguments={"path": "package.json", "content": "{}"},
+            )
+            messages = (
+                ChatMessage(role="system", content="rules"),
+                ChatMessage(role="user", content="加依赖"),
+                ChatMessage(role="assistant", content="", tool_calls=(call,)),
+                ChatMessage(
+                    role="tool",
+                    content="written package.json",
+                    tool_call_id="c1",
+                    name="write",
+                ),
+            )
+
+            await policy.prepare_next_turn(_snapshot(messages))
+
+            deps = [
+                record.value
+                for record in store.fact_records()
+                if record.key == "deps:modified"
+            ]
+            self.assertEqual(deps, ["package.json"])
+
+    async def test_user_constraint_update_supersedes_in_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=CompactionSettings(),
+            )
+            first = (
+                ChatMessage(role="system", content="rules"),
+                ChatMessage(role="user", content="禁止新增依赖"),
+                ChatMessage(role="assistant", content="ok"),
+            )
+            await policy.prepare_next_turn(_snapshot(first))
+            first_id = next(
+                record.id
+                for record in store.fact_records()
+                if record.key == "constraint:deps"
+            )
+
+            second = first + (
+                ChatMessage(role="user", content="现在允许新增依赖"),
+                ChatMessage(role="assistant", content="ok"),
+            )
+            await policy.prepare_next_turn(_snapshot(second))
+
+            view = replay(store.fact_records())
+            self.assertEqual(
+                view.active["constraint:deps"].value, "现在允许新增依赖"
+            )
+            self.assertEqual(
+                view.active["constraint:deps"].supersedes, first_id
+            )
 
     async def test_compaction_hook_runs_before_next_llm_call(self):
         class RecordingLLM:

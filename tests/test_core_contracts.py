@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from muti_agent.core import (
     AgentDefinition,
     BudgetSignal,
+    ChatMessage,
     Event,
     EventBus,
     EventType,
@@ -111,6 +112,19 @@ class CoreContractsTest(unittest.TestCase):
         self.assertEqual(budget.check("read"), BudgetSignal.HARD_EXCEEDED)
         budget.restore(0)
         self.assertEqual(budget.used, 0)
+
+    def test_chat_message_round_trip_keeps_tool_outcome(self):
+        message = ChatMessage(
+            role="tool",
+            content="1 failed",
+            tool_call_id="c1",
+            name="bash",
+            is_error=True,
+            exit_code=1,
+        )
+        restored = ChatMessage.from_dict(message.to_dict())
+        self.assertTrue(restored.is_error)
+        self.assertEqual(restored.exit_code, 1)
 
     def test_child_messages_carry_boundary_instruction(self):
         request = DispatchRequest(

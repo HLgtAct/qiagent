@@ -183,6 +183,18 @@ class MultiValueKeyTest(unittest.TestCase):
         apply_record(view, rec("r2", "cmd:failed", "npm test", "tool", 2.0))
         self.assertEqual(len(view.active_multi["cmd:failed"]), 2)
 
+    def test_dependency_manifest_is_multi_value_and_deduped(self):
+        view = LedgerView()
+        first = apply_record(
+            view, rec("r1", "deps:modified", "package.json", "tool", 1.0)
+        )
+        second = apply_record(
+            view, rec("r2", "deps:modified", "package.json", "tool", 2.0)
+        )
+        self.assertEqual(first.kind, "accept")
+        self.assertEqual(second.kind, "reject")
+        self.assertEqual(len(view.active_multi["deps:modified"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

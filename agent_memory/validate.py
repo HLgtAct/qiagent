@@ -7,7 +7,7 @@ from typing import Any
 
 from .ledger import Verdict
 
-TOOL_ONLY_PREFIXES = ("test:", "cmd:", "file:")
+TOOL_ONLY_PREFIXES = ("test:", "cmd:", "file:", "deps:")
 _ERROR_WORDS = (
     "error",
     "exception",

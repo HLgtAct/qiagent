@@ -44,4 +44,6 @@ class ToolRegistryExecutor:
         return HarnessToolResult(
             content=outcome.content,
             is_error=outcome.is_error,
+            # Third-party tools may implement only the minimal protocol.
+            exit_code=getattr(outcome, "exit_code", None),
         )

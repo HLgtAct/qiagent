@@ -31,6 +31,7 @@ class HarnessToolResult:
     is_error: bool = False
     terminate: bool = False
     details: Any = None
+    exit_code: int | None = None
 
 
 ToolHandler = Callable[

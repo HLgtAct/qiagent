@@ -439,6 +439,7 @@ class AgentHarness:
                 ),
                 tool_call_id=call.id,
                 name=call.name,
+                is_error=True,
             )
             for call in calls
         ]
@@ -541,6 +542,8 @@ class AgentHarness:
                     content=result.content,
                     tool_call_id=call.id,
                     name=call.name,
+                    is_error=result.is_error,
+                    exit_code=result.exit_code,
                 ),
                 result=result,
             )

@@ -168,6 +168,7 @@ class CompactionPolicy:
                 entry_id,
                 ts=self.store.now(),
                 is_first=self._user_count == 0,
+                active=self.view.active,
             )
             self._user_count += 1
         elif message.role == "tool" and message.tool_call_id:
@@ -179,7 +180,8 @@ class CompactionPolicy:
                 arguments,
                 MemoryToolResult(
                     content=message.content,
-                    is_error=False,
+                    is_error=message.is_error,
+                    exit_code=message.exit_code,
                 ),
                 entry_id,
                 ts=self.store.now(),

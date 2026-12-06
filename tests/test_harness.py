@@ -514,6 +514,49 @@ class HarnessLoopTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tool_span.status, "OK")
         self.assertEqual(tool_span.attributes["tool_name"], "echo")
 
+    async def test_tool_outcome_metadata_is_propagated_to_message(self):
+        executor = FunctionToolExecutor()
+
+        async def bash(arguments, context):
+            return HarnessToolResult(
+                content="1 failed", is_error=True, exit_code=1
+            )
+
+        executor.register(
+            name="bash",
+            description="bash",
+            parameters={
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+            },
+            handler=bash,
+        )
+        llm = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="c1",
+                            name="bash",
+                            arguments={"command": "pytest -q"},
+                        ),
+                    ),
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+
+        result = await AgentHarness(llm=llm, tools=executor).run("run tests")
+
+        tool_message = next(
+            message
+            for message in result.messages
+            if message.role == "tool"
+        )
+        self.assertTrue(tool_message.is_error)
+        self.assertEqual(tool_message.exit_code, 1)
+
     async def test_parallel_tool_execution_preserves_call_order(self):
         executor = FunctionToolExecutor()
 

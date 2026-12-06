@@ -232,7 +232,15 @@ def run_loop(
     micro_total = 0
     user_entry = store.append("message", {"role": "user", "content": task})
     _record_facts(
-        view, store, extract_user_facts(task, user_entry, ts=store.now(), is_first=True)
+        view,
+        store,
+        extract_user_facts(
+            task,
+            user_entry,
+            ts=store.now(),
+            is_first=True,
+            active=view.active,
+        ),
     )
     final_text = ""
     turns = 0

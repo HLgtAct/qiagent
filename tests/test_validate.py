@@ -110,6 +110,20 @@ class ValidateClaimTest(unittest.TestCase):
         )
         self.assertEqual(verdict.kind, "reject")
 
+    def test_rejects_llm_claim_on_dependency_manifest_key(self):
+        entries = {"e1": entry("e1", "修改了 package.json")}
+        verdict = validate_claim(
+            {
+                "key": "deps:modified",
+                "value": "package.json",
+                "source_entry_ids": ["e1"],
+                "spans": ["package.json"],
+            },
+            entries,
+            {},
+        )
+        self.assertEqual(verdict.kind, "reject")
+
     def test_rejects_claim_contradicting_tool_fact(self):
         entries = {"e1": entry("e1", "构建产物已生成到 dist/app.js")}
         verdict = validate_claim(

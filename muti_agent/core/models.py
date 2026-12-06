@@ -295,6 +295,8 @@ class ChatMessage:
     tool_calls: tuple[ToolCall, ...] = ()
     tool_call_id: str | None = None
     name: str | None = None
+    is_error: bool = False
+    exit_code: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -303,6 +305,8 @@ class ChatMessage:
             "tool_calls": [call.to_dict() for call in self.tool_calls],
             "tool_call_id": self.tool_call_id,
             "name": self.name,
+            "is_error": self.is_error,
+            "exit_code": self.exit_code,
         }
 
     @classmethod
@@ -317,6 +321,8 @@ class ChatMessage:
             ),
             tool_call_id=data.get("tool_call_id"),
             name=data.get("name"),
+            is_error=bool(data.get("is_error", False)),
+            exit_code=data.get("exit_code"),
         )
 
 

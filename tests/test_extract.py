@@ -3,6 +3,7 @@ import unittest
 
 from agent_memory import extract
 from agent_memory.extract import ToolResult, extract_from_tool_result, extract_user_facts
+from agent_memory.ledger import apply_record, replay
 
 
 class ToolExtractionTest(unittest.TestCase):
@@ -61,6 +62,35 @@ class ToolExtractionTest(unittest.TestCase):
         )
         self.assertEqual(records, [])
 
+    def test_failed_file_ops_do_not_enter_ledger(self):
+        for name in ("read", "write", "edit"):
+            records = extract_from_tool_result(
+                name,
+                {"path": "src/user.ts"},
+                ToolResult("permission denied", is_error=True),
+                "e1",
+                ts=1.0,
+            )
+            self.assertEqual(records, [], name)
+
+    def test_dependency_manifest_change_is_recorded(self):
+        records = extract_from_tool_result(
+            "write",
+            {"path": "app\\pyproject.toml"},
+            ToolResult("ok"),
+            "e5",
+            ts=1.0,
+        )
+        pairs = {(record.key, record.value) for record in records}
+        self.assertIn(("file:modified", "app/pyproject.toml"), pairs)
+        self.assertIn(("deps:modified", "app/pyproject.toml"), pairs)
+
+    def test_non_manifest_write_has_no_deps_fact(self):
+        records = extract_from_tool_result(
+            "edit", {"path": "src/app.ts"}, ToolResult("ok"), "e6", ts=1.0
+        )
+        self.assertNotIn("deps:modified", {record.key for record in records})
+
     def test_records_carry_entry_id_and_tool_source(self):
         records = extract_from_tool_result(
             "read", {"path": "a.ts"}, ToolResult("x"), "e42", ts=1.0
@@ -95,6 +125,30 @@ class UserExtractionTest(unittest.TestCase):
         self.assertEqual(len(first), 1)
         self.assertEqual(len(second), 1)
         self.assertNotEqual(first[0].key, second[0].key)
+
+    def test_update_cue_supersedes_active_constraint(self):
+        first = extract_user_facts("禁止新增依赖", "e1", ts=1.0)
+        view = replay([])
+        self.assertEqual(apply_record(view, first[0]).kind, "accept")
+
+        updated = extract_user_facts(
+            "现在允许新增依赖", "e2", ts=2.0, active=view.active
+        )
+        self.assertEqual(len(updated), 1)
+        self.assertEqual(updated[0].key, "constraint:deps")
+        self.assertEqual(updated[0].supersedes, first[0].id)
+        self.assertEqual(apply_record(view, updated[0]).kind, "accept")
+        self.assertEqual(
+            view.active["constraint:deps"].value, "现在允许新增依赖"
+        )
+
+    def test_update_cue_without_active_creates_constraint(self):
+        records = extract_user_facts("改为兼容 Java 11", "e3", ts=3.0)
+        self.assertEqual([record.key for record in records], ["constraint:compat"])
+        self.assertIsNone(records[0].supersedes)
+
+    def test_update_cue_without_topic_is_ignored(self):
+        self.assertEqual(extract_user_facts("现在允许我看看", "e4", ts=4.0), [])
 
 
 class PurityTest(unittest.TestCase):

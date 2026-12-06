@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 SOURCE_RANK = {"tool": 3, "user": 2, "llm": 1}
-MULTI_VALUE_KEYS = frozenset({"file:read", "file:modified", "cmd:failed"})
+MULTI_VALUE_KEYS = frozenset(
+    {"file:read", "file:modified", "deps:modified", "cmd:failed"}
+)
 
 
 @dataclass(frozen=True)
