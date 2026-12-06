@@ -1,0 +1,213 @@
+"""Context governance for the generic harness.
+
+This module is an adapter, not a replacement for ``agent_memory``:
+
+* the existing SessionStore/Ledger/Compaction implementation stays unchanged;
+* the harness transcript is mirrored into a SessionStore;
+* a compaction result becomes a ``TurnPatch`` for the next LLM call only;
+* the full harness transcript is never rewritten.
+
+System messages are kept outside the compacted history because harness rules
+and explicit user constraints must survive every compaction boundary.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from dataclasses import dataclass
+from typing import Any
+
+from agent_memory.compaction import (
+    CompactionSettings,
+    compact,
+    context_tokens,
+    microcompact_items,
+)
+from agent_memory.extract import (
+    ToolResult as MemoryToolResult,
+    extract_from_tool_result,
+    extract_user_facts,
+)
+from agent_memory.ledger import (
+    LedgerView,
+    apply_record,
+    fact_to_dict,
+    replay,
+)
+from agent_memory.provider import Provider, estimate_tokens
+from agent_memory.session import SessionStore
+
+from ..core.models import ChatMessage
+from .loop import HarnessHooks, TurnPatch, TurnSnapshot
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class CompactionEvent:
+    kind: str
+    tokens_before: int
+    tokens_after: int
+    micro_replaced: int = 0
+
+
+class CompactionPolicy:
+    """Bridge ``agent_memory`` compaction into a harness ``prepare_next_turn``.
+
+    ``provider`` is the synchronous provider expected by ``agent_memory``
+    (``FauxProvider`` or ``OpenAICompatProvider``). Compaction does not run on
+    the event loop thread; it is offloaded with ``asyncio.to_thread``.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: SessionStore,
+        provider: Provider,
+        settings: CompactionSettings | None = None,
+        extract_facts: bool = True,
+        overhead_tokens: int = 0,
+    ) -> None:
+        self.store = store
+        self.provider = provider
+        self.settings = settings or CompactionSettings()
+        self.extract_facts = extract_facts
+        self.overhead_tokens = max(0, overhead_tokens)
+        self.view: LedgerView = replay(store.fact_records())
+        self.events: list[CompactionEvent] = []
+        self.last_error: str | None = None
+        self._synced = 0
+        self._user_count = 0
+        self._tool_calls: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._system_messages: list[ChatMessage] = []
+
+    def as_hooks(self) -> HarnessHooks:
+        return HarnessHooks(prepare_next_turn=self.prepare_next_turn)
+
+    async def prepare_next_turn(
+        self, snapshot: TurnSnapshot
+    ) -> TurnPatch | None:
+        try:
+            return await asyncio.to_thread(self._prepare_sync, snapshot)
+        except Exception as exc:
+            # Context management is an optimization; it must not kill a run.
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            logger.exception("context compaction failed")
+            return None
+
+    def _prepare_sync(self, snapshot: TurnSnapshot) -> TurnPatch | None:
+        self._sync(snapshot.messages)
+        overhead = self._overhead_tokens(snapshot)
+        result = compact(
+            self.store,
+            self.view,
+            self.provider,
+            self.settings,
+            extra_tokens=overhead,
+        )
+        if result is not None:
+            self.events.append(
+                CompactionEvent(
+                    kind=result.kind,
+                    tokens_before=result.tokens_before,
+                    tokens_after=result.tokens_after,
+                )
+            )
+            return TurnPatch(messages=self._context_messages())
+
+        items = self.store.context_items()
+        tokens = (
+            context_tokens([item.message for item in items]) + overhead
+        )
+        if tokens >= self.settings.micro_ratio * self.settings.context_window:
+            items, replaced = microcompact_items(items, self.settings)
+            if replaced:
+                self.events.append(
+                    CompactionEvent(
+                        kind="micro",
+                        tokens_before=tokens,
+                        tokens_after=context_tokens(
+                            [item.message for item in items]
+                        )
+                        + overhead,
+                        micro_replaced=replaced,
+                    )
+                )
+                return TurnPatch(
+                    messages=self._context_messages(items)
+                )
+        return None
+
+    def _sync(self, messages: tuple[ChatMessage, ...]) -> None:
+        self._system_messages = [
+            message for message in messages if message.role == "system"
+        ]
+        non_system = [
+            message for message in messages if message.role != "system"
+        ]
+        for message in non_system[self._synced :]:
+            entry_id = self.store.append(
+                "message", message.to_dict()
+            )
+            if message.role == "assistant":
+                for call in message.tool_calls:
+                    self._tool_calls[call.id] = (
+                        call.name,
+                        dict(call.arguments),
+                    )
+            if self.extract_facts:
+                self._extract(message, entry_id)
+        self._synced = len(non_system)
+
+    def _extract(self, message: ChatMessage, entry_id: str) -> None:
+        if message.role == "user":
+            records = extract_user_facts(
+                message.content,
+                entry_id,
+                ts=self.store.now(),
+                is_first=self._user_count == 0,
+            )
+            self._user_count += 1
+        elif message.role == "tool" and message.tool_call_id:
+            name, arguments = self._tool_calls.get(
+                message.tool_call_id, (message.name or "", {})
+            )
+            records = extract_from_tool_result(
+                name,
+                arguments,
+                MemoryToolResult(
+                    content=message.content,
+                    is_error=False,
+                ),
+                entry_id,
+                ts=self.store.now(),
+            )
+        else:
+            return
+        for record in records:
+            verdict = apply_record(self.view, record)
+            if verdict.kind in ("accept", "contested"):
+                self.store.append("fact", fact_to_dict(record))
+
+    def _context_messages(self, items=None) -> list[ChatMessage]:
+        if items is None:
+            items = self.store.context_items()
+        kept = [ChatMessage.from_dict(item.message) for item in items]
+        return [*self._system_messages, *kept]
+
+    def _overhead_tokens(self, snapshot: TurnSnapshot) -> int:
+        overhead = self.overhead_tokens + sum(
+            estimate_tokens(message.content)
+            for message in self._system_messages
+        )
+        if snapshot.tool_specs:
+            declarations = [
+                spec.to_function_declaration()
+                for spec in snapshot.tool_specs
+            ]
+            overhead += estimate_tokens(
+                json.dumps(declarations, ensure_ascii=False)
+            )
+        return overhead

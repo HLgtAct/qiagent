@@ -270,9 +270,13 @@ def compact(
     view: LedgerView,
     provider: Provider,
     settings: CompactionSettings,
+    *,
+    extra_tokens: int = 0,
 ) -> CompactionResult | None:
     items = store.context_items()
-    tokens = context_tokens([item.message for item in items])
+    tokens = context_tokens([item.message for item in items]) + max(
+        0, extra_tokens
+    )
     if not needs_full_compaction(tokens, settings):
         return None
     raw = [item for item in items if item.kind == "message"]
@@ -304,7 +308,11 @@ def compact(
     if settings.enable_llm_claims:
         accepted, rejected = _harvest_claims(store, view, provider, narrative)
     summary = narrative + "\n\n" + serialize_active(view)
-    tokens_after = estimate_tokens(summary) + context_tokens([item.message for item in kept])
+    tokens_after = (
+        estimate_tokens(summary)
+        + context_tokens([item.message for item in kept])
+        + max(0, extra_tokens)
+    )
     store.append(
         "compaction",
         {
