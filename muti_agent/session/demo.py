@@ -154,7 +154,8 @@ async def normal_turn_and_replay(stores: DemoStores) -> None:
     truncated = await runner.replay(thread.thread_id, 1)
     print(
         f"- 热流截断后重连 mode={truncated.mode} "
-        f"truncated={truncated.truncated}"
+        f"truncated={truncated.truncated} "
+        f"frames={len(truncated.frames)}"
     )
 
 

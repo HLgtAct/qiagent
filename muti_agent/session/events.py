@@ -274,6 +274,8 @@ class ReplayResult:
     frames: tuple[EventFrame, ...]
     last_seq: int
     snapshot_seq: int | None = None
+    # Hot window was truncated; frames are rebuilt from snapshot + cold archive
+    # when available, otherwise they start at the surviving hot boundary.
     truncated: bool = False
 
     def to_sse(self) -> str:
@@ -308,7 +310,7 @@ class ReplayGateway:
         if wants_snapshot and snapshot is not None:
             snapshot_frame = _snapshot_frame(snapshot)
             after = max(cursor, snapshot.seq)
-            deltas = await self.events.read(thread_id, after_seq=after)
+            deltas = await self._read_after(thread_id, after)
             frames = [snapshot_frame, *deltas]
             return ReplayResult(
                 thread_id,
@@ -321,7 +323,7 @@ class ReplayGateway:
 
         if cursor == 0:
             min_seq = await self.events.min_hot_seq(thread_id)
-            frames = await self.events.read(thread_id, after_seq=0)
+            frames = await self._read_after(thread_id, 0)
             truncated = min_seq > 1
             return ReplayResult(
                 thread_id,
@@ -331,7 +333,7 @@ class ReplayGateway:
                 truncated=truncated,
             )
 
-        frames = await self.events.read(thread_id, after_seq=cursor)
+        frames = await self._read_after(thread_id, cursor)
         return ReplayResult(
             thread_id,
             "truncated" if gap else "incremental",
@@ -339,6 +341,25 @@ class ReplayGateway:
             latest,
             truncated=gap,
         )
+
+    async def _read_after(
+        self, thread_id: str, after_seq: int
+    ) -> list[EventFrame]:
+        """Prefer the hot window; fall back to the cold archive to avoid holes.
+
+        A snapshot can be older than ``min_hot_seq`` when a long turn fills the
+        hot window before the next turn-boundary snapshot. Reading only the hot
+        window would drop ``(snapshot_seq, min_hot_seq)``; the append-only
+        archive is authoritative and fills that gap.
+        """
+
+        if await self.events.has_gap(thread_id, after_seq):
+            archived = await self.events.replay_from_archive(
+                thread_id, after_seq=after_seq
+            )
+            if archived:
+                return archived
+        return await self.events.read(thread_id, after_seq=after_seq)
 
 
 def parse_cursor(*values: Any) -> int:

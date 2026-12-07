@@ -22,8 +22,10 @@ from muti_agent.session import (
     JournaledToolExecutor,
     LeaseManager,
     Reconciliation,
+    ReplayGateway,
     StaleEpochError,
     ThreadBusyError,
+    ThreadSnapshot,
 )
 from muti_agent.session.locks import KeyLocks
 
@@ -631,6 +633,69 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(accepted)
         self.assertEqual(cursor.applied_seq, latest)
         self.assertEqual(cursor.accept(from_zero.frames), [])
+
+    async def test_snapshot_fallback_fills_hot_gap_from_cold_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = DurableEventLog(
+                hot_limit=3, archive=JsonlEventArchive(tmp)
+            )
+            snapshots = InMemorySnapshotStore()
+            for index in range(10):
+                await events.append(
+                    "th-archive", "tick", {"index": index}
+                )
+            await snapshots.save(
+                ThreadSnapshot(
+                    snapshot_id="snap",
+                    thread_id="th-archive",
+                    seq=3,
+                    state={"restored": True},
+                )
+            )
+            gateway = ReplayGateway(events, snapshots)
+
+            result = await gateway.replay("th-archive", 0)
+
+            self.assertEqual(result.mode, "snapshot")
+            self.assertEqual(result.frames[0].type, "snapshot.sync")
+            self.assertEqual(
+                [frame.seq for frame in result.frames],
+                list(range(3, 11)),
+            )
+
+    async def test_truncated_replay_without_snapshot_uses_cold_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = DurableEventLog(
+                hot_limit=3, archive=JsonlEventArchive(tmp)
+            )
+            for index in range(10):
+                await events.append(
+                    "th-archive-2", "tick", {"index": index}
+                )
+            gateway = ReplayGateway(events, InMemorySnapshotStore())
+
+            result = await gateway.replay("th-archive-2", 1)
+
+            self.assertEqual(result.mode, "truncated")
+            self.assertTrue(result.truncated)
+            self.assertEqual(
+                [frame.seq for frame in result.frames],
+                list(range(2, 11)),
+            )
+
+    async def test_truncated_replay_without_archive_keeps_hot_window(self):
+        events = DurableEventLog(hot_limit=3)
+        for index in range(10):
+            await events.append("th-no-archive", "tick", {"index": index})
+        gateway = ReplayGateway(events, InMemorySnapshotStore())
+
+        result = await gateway.replay("th-no-archive", 1)
+
+        self.assertEqual(result.mode, "truncated")
+        self.assertTrue(result.truncated)
+        self.assertEqual(
+            [frame.seq for frame in result.frames], [8, 9, 10]
+        )
 
 
 class FilePersistenceTest(unittest.IsolatedAsyncioTestCase):
