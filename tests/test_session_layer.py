@@ -1,0 +1,744 @@
+"""Tests for the durable Session/Thread/Turn runtime."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from muti_agent.core.llm import LLMResponse, ScriptedLLM
+from muti_agent.core.models import ToolCall
+from muti_agent.harness import FunctionToolExecutor
+from muti_agent.harness.tools import HarnessToolContext
+from muti_agent.session import (
+    ClientCursor,
+    DurableEventLog,
+    DurableTurnRunner,
+    InMemoryRepository,
+    InMemorySnapshotStore,
+    JsonFileRepository,
+    JsonFileSnapshotStore,
+    JsonlEventArchive,
+    JournaledToolExecutor,
+    LeaseManager,
+    Reconciliation,
+    StaleEpochError,
+    ThreadBusyError,
+)
+from muti_agent.session.locks import KeyLocks
+
+
+class SimulatedCrash(BaseException):
+    """A process-level crash that bypasses ordinary ``except Exception``."""
+
+
+def _tool_call(call_id: str = "c1", name: str = "echo") -> ToolCall:
+    return ToolCall(id=call_id, name=name, arguments={"q": "probe"})
+
+
+def _echo_executor(calls: list) -> FunctionToolExecutor:
+    executor = FunctionToolExecutor()
+
+    async def echo(arguments, context):
+        calls.append(dict(arguments))
+        return f"echo:{arguments.get('q', '')}"
+
+    executor.register(
+        name="echo",
+        description="echo",
+        parameters={"type": "object", "properties": {"q": {"type": "string"}}},
+        handler=echo,
+    )
+    return executor
+
+
+def _send_executor(calls: list, *, crash: bool = True) -> FunctionToolExecutor:
+    executor = FunctionToolExecutor()
+
+    async def send(arguments, context):
+        calls.append(dict(arguments))
+        if crash:
+            raise SimulatedCrash()
+        return "sent"
+
+    executor.register(
+        name="send",
+        description="non-idempotent email send",
+        parameters={"type": "object", "properties": {"to": {"type": "string"}}},
+        handler=send,
+    )
+    return executor
+
+
+class _CrashOnNthCall:
+    def __init__(self, first: LLMResponse, *, crash_on: int = 2) -> None:
+        self.first = first
+        self.crash_on = crash_on
+        self.calls = 0
+
+    async def complete(self, messages, *, tools=(), model=None, temperature=0.0):
+        self.calls += 1
+        if self.calls >= self.crash_on:
+            raise SimulatedCrash()
+        return self.first
+
+
+class _RecordingProvider:
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self.responses = list(responses)
+        self.calls: list[list] = []
+
+    async def complete(self, messages, *, tools=(), model=None, temperature=0.0):
+        self.calls.append(list(messages))
+        return self.responses.pop(0)
+
+
+class _AppliedReconciler:
+    async def reconcile(self, intent):
+        return Reconciliation(
+            "applied",
+            content="downstream confirmed the send",
+            external_ref_id="mail-1",
+        )
+
+
+class _UnknownReconciler:
+    async def reconcile(self, intent):
+        return Reconciliation("unknown", note="no downstream ledger")
+
+
+def _runner(
+    provider,
+    tools=None,
+    *,
+    repository=None,
+    events=None,
+    snapshots=None,
+    owner: str = "worker-1",
+    hot_limit: int = 2000,
+    **kwargs,
+) -> tuple[DurableTurnRunner, InMemoryRepository, DurableEventLog]:
+    repository = repository or InMemoryRepository()
+    events = events or DurableEventLog(hot_limit=hot_limit)
+    snapshots = snapshots or InMemorySnapshotStore()
+    runner = DurableTurnRunner(
+        repository=repository,
+        events=events,
+        llm=provider,
+        tools=tools,
+        snapshots=snapshots,
+        owner=owner,
+        lease_ttl_sec=30.0,
+        heartbeat_interval_sec=0,
+        **kwargs,
+    )
+    return runner, repository, events
+
+
+class HierarchyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_session_thread_turn_and_queue_policies(self):
+        runner, repository, _ = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="unused")])
+        )
+        session = await runner.create_session(user_id="u-1")
+        thread = await runner.create_thread(session.session_id)
+        self.assertEqual(thread.session_id, session.session_id)
+
+        first = await runner.submit(thread.thread_id, "first")
+        with self.assertRaises(ThreadBusyError):
+            await runner.submit(thread.thread_id, "nope", policy="reject")
+
+        second = await runner.submit(thread.thread_id, "cancel it", policy="cancel")
+        stored_first = await repository.load_turn(first.turn_id)
+        self.assertEqual(stored_first.status, "cancelled")
+        self.assertEqual(second.status, "queued")
+
+        third = await runner.submit(thread.thread_id, "queued")
+        turns = await repository.list_turns(thread.thread_id)
+        self.assertEqual(
+            [turn.status for turn in turns],
+            ["cancelled", "queued", "queued"],
+        )
+        self.assertEqual(turns[-1].turn_id, third.turn_id)
+
+
+class IntentLifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_intent_is_committed_and_replayed_without_reexecution(self):
+        calls: list = []
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(content="", tool_calls=(_tool_call(),)),
+                LLMResponse(content="done"),
+            ]
+        )
+        runner, repository, _ = _runner(provider, _echo_executor(calls))
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "use echo")
+        outcome = await runner.run_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(len(calls), 1)
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "committed")
+        self.assertEqual(intent.attempt_count, 1)
+        self.assertTrue(intent.idempotency_key)
+
+        stored = await repository.load_turn(turn.turn_id)
+        executor = JournaledToolExecutor(
+            _echo_executor(calls),
+            runner.journal,
+            thread_id=thread.thread_id,
+            turn_id=turn.turn_id,
+            epoch=stored.epoch,
+        )
+        context = HarnessToolContext(
+            run_id="r1", trace_id="t1", turn=1, tool_call_id="c1"
+        )
+        replay = await executor.execute(_tool_call(), context)
+
+        self.assertEqual(replay.content, "echo:probe")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(executor.flags.replayed_intents, 1)
+
+    async def test_inflight_intent_is_matched_by_args_after_call_id_change(self):
+        calls: list = []
+        runner, repository, _ = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="unused")])
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "queued")
+
+        intent = await runner.journal.plan(
+            thread_id=thread.thread_id,
+            turn_id=turn.turn_id,
+            epoch=turn.epoch,
+            tool_call_id="old-call",
+            step_seq=1,
+            tool_name="echo",
+            arguments={"q": "probe"},
+            side_effect_level="read_only",
+        )
+        await runner.journal.mark_dispatched(intent, turn.epoch)
+
+        executor = JournaledToolExecutor(
+            _echo_executor(calls),
+            runner.journal,
+            thread_id=thread.thread_id,
+            turn_id=turn.turn_id,
+            epoch=turn.epoch,
+        )
+        context = HarnessToolContext(
+            run_id="r1", trace_id="t1", turn=1, tool_call_id="old-call"
+        )
+        # The restarted model emits a new tool_call_id with identical arguments.
+        result = await executor.execute(
+            ToolCall(id="new-call", name="echo", arguments={"q": "probe"}),
+            context,
+        )
+
+        self.assertEqual(result.content, "echo:probe")
+        self.assertEqual(len(calls), 1)
+        stored = await repository.load_intent(turn.turn_id, "old-call")
+        self.assertEqual(stored.status, "committed")
+        self.assertEqual(stored.attempt_count, 2)
+
+
+class RecoveryTest(unittest.IsolatedAsyncioTestCase):
+    async def test_dispatched_side_effect_is_reconciled_not_retried(self):
+        sent: list = []
+        crash_provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c1", name="send", arguments={"to": "a@b"}),
+                    ),
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        runner, repository, events = _runner(
+            crash_provider,
+            _send_executor(sent),
+            side_effects={"send": "side_effect_write"},
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+
+        with self.assertRaises(SimulatedCrash):
+            await runner.run_turn(turn.turn_id)
+
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.status, "running")
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "dispatched")
+        self.assertEqual(len(sent), 1)
+
+        resumed_provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c2", name="send", arguments={"to": "a@b"}),
+                    ),
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        resumed, _, _ = _runner(
+            resumed_provider,
+            _send_executor(sent),
+            repository=repository,
+            events=events,
+            owner="worker-2",
+            side_effects={"send": "side_effect_write"},
+            reconciler=_AppliedReconciler(),
+        )
+        outcome = await resumed.recover_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(len(sent), 1)
+        reconciled = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(reconciled.status, "reconciled")
+        self.assertEqual(reconciled.external_ref_id, "mail-1")
+
+    async def test_unreconcilable_side_effect_waits_for_human(self):
+        sent: list = []
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c1", name="send", arguments={"to": "a@b"}),
+                    ),
+                )
+            ]
+        )
+        runner, repository, events = _runner(
+            provider,
+            _send_executor(sent),
+            side_effects={"send": "side_effect_write"},
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+        with self.assertRaises(SimulatedCrash):
+            await runner.run_turn(turn.turn_id)
+
+        resumed, _, _ = _runner(
+            ScriptedLLM(
+                responses=[
+                    LLMResponse(
+                        content="",
+                        tool_calls=(
+                            ToolCall(
+                                id="c2",
+                                name="send",
+                                arguments={"to": "a@b"},
+                            ),
+                        ),
+                    ),
+                    LLMResponse(content="done"),
+                ]
+            ),
+            _send_executor(sent),
+            repository=repository,
+            events=events,
+            owner="worker-2",
+            side_effects={"send": "side_effect_write"},
+            reconciler=_UnknownReconciler(),
+        )
+        outcome = await resumed.recover_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "waiting_human")
+        self.assertIsNotNone(outcome.turn.resume_token)
+        self.assertEqual(len(sent), 1)
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "uncertain")
+
+        await resumed.resolve_intent(
+            turn.turn_id, "c1", content="human confirmed the mail was sent"
+        )
+        final = await resumed.resume_turn(
+            turn.turn_id, outcome.turn.resume_token
+        )
+        self.assertEqual(final.status, "completed")
+        self.assertEqual(len(sent), 1)
+
+    async def test_checkpoint_resume_does_not_repeat_completed_tool(self):
+        calls: list = []
+        crash_provider = _CrashOnNthCall(
+            LLMResponse(content="", tool_calls=(_tool_call(),)), crash_on=2
+        )
+        runner, repository, events = _runner(
+            crash_provider, _echo_executor(calls)
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "use echo")
+
+        with self.assertRaises(SimulatedCrash):
+            await runner.run_turn(turn.turn_id)
+
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertIsNotNone(checkpoint)
+        self.assertEqual(checkpoint.turn_index, 1)
+        self.assertEqual(checkpoint.tool_calls, 1)
+        self.assertEqual(len(calls), 1)
+
+        resumed, _, _ = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="recovered")]),
+            _echo_executor(calls),
+            repository=repository,
+            events=events,
+            owner="worker-2",
+        )
+        outcome = await resumed.recover_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertTrue(outcome.checkpoint_used)
+        self.assertEqual(len(calls), 1)
+
+
+class ControlTest(unittest.IsolatedAsyncioTestCase):
+    async def test_pause_and_resume_from_checkpoint(self):
+        refs: dict = {}
+        executor = FunctionToolExecutor()
+
+        async def approval(arguments, context):
+            await refs["runner"].request_pause(refs["turn_id"], "needs approval")
+            return "queued for approval"
+
+        executor.register(
+            name="approval",
+            description="needs approval",
+            parameters={"type": "object", "properties": {}},
+            handler=approval,
+        )
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c1", name="approval", arguments={}),
+                    ),
+                ),
+                LLMResponse(content="approved and done"),
+            ]
+        )
+        runner, repository, _ = _runner(provider, executor)
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "ask")
+        refs.update(runner=runner, turn_id=turn.turn_id)
+
+        first = await runner.run_turn(turn.turn_id)
+        self.assertEqual(first.status, "waiting_input")
+        self.assertIsNotNone(first.turn.resume_token)
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertEqual(checkpoint.turn_index, 1)
+
+        final = await runner.resume_turn(
+            turn.turn_id, first.turn.resume_token, input_text="approved"
+        )
+        self.assertEqual(final.status, "completed")
+        self.assertEqual(final.final_message.content, "approved and done")
+
+    async def test_pause_after_final_answer_honours_resume_input(self):
+        refs: dict = {}
+
+        class _PauseThenAnswer:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def complete(
+                self, messages, *, tools=(), model=None, temperature=0.0
+            ):
+                self.calls += 1
+                if self.calls == 1:
+                    await refs["runner"].request_pause(
+                        refs["turn_id"], "review draft"
+                    )
+                    return LLMResponse(content="draft answer")
+                return LLMResponse(content="final after review")
+
+        runner, repository, _ = _runner(_PauseThenAnswer())
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "draft it")
+        refs.update(runner=runner, turn_id=turn.turn_id)
+
+        first = await runner.run_turn(turn.turn_id)
+        self.assertEqual(first.status, "waiting_input")
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertEqual(checkpoint.messages[-1]["role"], "assistant")
+
+        final = await runner.resume_turn(
+            turn.turn_id, first.turn.resume_token, input_text="looks good"
+        )
+        self.assertEqual(final.status, "completed")
+        self.assertEqual(final.final_message.content, "final after review")
+
+    async def test_steer_is_injected_before_next_turn(self):
+        refs: dict = {}
+        executor = FunctionToolExecutor()
+
+        async def echo(arguments, context):
+            await refs["runner"].steer(refs["turn_id"], "focus on the new evidence")
+            return "echo:ok"
+
+        executor.register(
+            name="echo",
+            description="echo",
+            parameters={"type": "object", "properties": {}},
+            handler=echo,
+        )
+        provider = _RecordingProvider(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=(ToolCall(id="c1", name="echo", arguments={}),),
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        runner, _, _ = _runner(provider, executor)
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "start")
+        refs.update(runner=runner, turn_id=turn.turn_id)
+
+        outcome = await runner.run_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "completed")
+        self.assertTrue(
+            any(
+                message.role == "user"
+                and message.content == "[steer] focus on the new evidence"
+                for message in provider.calls[1]
+            )
+        )
+
+    async def test_cancel_stops_at_turn_boundary(self):
+        refs: dict = {}
+        executor = FunctionToolExecutor()
+
+        async def echo(arguments, context):
+            await refs["runner"].cancel(refs["turn_id"])
+            return "echo:ok"
+
+        executor.register(
+            name="echo",
+            description="echo",
+            parameters={"type": "object", "properties": {}},
+            handler=echo,
+        )
+        provider = _RecordingProvider(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=(ToolCall(id="c1", name="echo", arguments={}),),
+                ),
+                LLMResponse(content="should not be reached"),
+            ]
+        )
+        runner, repository, _ = _runner(provider, executor)
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "start")
+        refs.update(runner=runner, turn_id=turn.turn_id)
+
+        outcome = await runner.run_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "cancelled")
+        self.assertEqual(len(provider.calls), 1)
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.status, "cancelled")
+
+
+class LeaseTest(unittest.IsolatedAsyncioTestCase):
+    async def test_fencing_token_rejects_the_old_owner(self):
+        runner, repository, _ = _runner(
+            ScriptedLLM(responses=[LLMResponse(content="unused")])
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "queued")
+
+        leases = LeaseManager(repository)
+        first = await leases.acquire(turn.turn_id, "worker-a", ttl_sec=0)
+        self.assertEqual(first.epoch, 1)
+        second = await leases.acquire(turn.turn_id, "worker-b", ttl_sec=30)
+        self.assertEqual(second.epoch, 2)
+
+        with self.assertRaises(StaleEpochError):
+            await leases.renew(first, ttl_sec=30)
+        with self.assertRaises(StaleEpochError):
+            await repository.update_turn(
+                turn.turn_id, lambda current: current, expected_epoch=1
+            )
+
+        await leases.release(first)
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.lease_owner, "worker-b")
+        self.assertEqual(stored.epoch, 2)
+
+
+class ReplayTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cursor_increments_and_snapshot_fallback(self):
+        calls: list = []
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(content="", tool_calls=(_tool_call(),)),
+                LLMResponse(content="answer"),
+            ]
+        )
+        runner, _, events = _runner(
+            provider, _echo_executor(calls), hot_limit=5
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "use echo")
+        outcome = await runner.run_turn(turn.turn_id)
+        self.assertEqual(outcome.status, "completed")
+
+        latest = await events.latest_seq(thread.thread_id)
+        self.assertGreaterEqual(latest, 6)
+
+        from_zero = await runner.replay(thread.thread_id, 0)
+        self.assertEqual(from_zero.mode, "snapshot")
+        self.assertEqual(from_zero.snapshot_seq, latest)
+        self.assertEqual(from_zero.frames[0].type, "snapshot.sync")
+        self.assertEqual(
+            from_zero.frames[0].payload["state"]["thread"]["thread_id"],
+            thread.thread_id,
+        )
+
+        incremental = await runner.replay(thread.thread_id, latest - 1)
+        self.assertEqual(incremental.mode, "incremental")
+        self.assertEqual(len(incremental.frames), 1)
+        self.assertEqual(incremental.frames[0].seq, latest)
+
+        gap = await runner.replay(thread.thread_id, 1)
+        self.assertEqual(gap.mode, "snapshot")
+        self.assertTrue(gap.truncated)
+
+        cursor = ClientCursor()
+        accepted = cursor.accept(from_zero.frames)
+        self.assertTrue(accepted)
+        self.assertEqual(cursor.applied_seq, latest)
+        self.assertEqual(cursor.accept(from_zero.frames), [])
+
+
+class FilePersistenceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_json_store_roundtrip_and_replay(self):
+        calls: list = []
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(content="", tool_calls=(_tool_call(),)),
+                LLMResponse(content="persisted"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locks = KeyLocks()
+            repository = JsonFileRepository(root, locks=locks)
+            events = DurableEventLog(
+                hot_limit=100,
+                archive=JsonlEventArchive(root),
+                locks=locks,
+            )
+            snapshots = JsonFileSnapshotStore(root, locks=locks)
+            runner, _, _ = _runner(
+                provider,
+                _echo_executor(calls),
+                repository=repository,
+                events=events,
+                snapshots=snapshots,
+            )
+            session = await runner.create_session(user_id="u-file")
+            thread = await runner.create_thread(session.session_id)
+            turn = await runner.submit(thread.thread_id, "use echo")
+            outcome = await runner.run_turn(turn.turn_id)
+            self.assertEqual(outcome.status, "completed")
+
+            reopened_repo = JsonFileRepository(root, locks=KeyLocks())
+            reopened_events = DurableEventLog(
+                hot_limit=100,
+                archive=JsonlEventArchive(root),
+                locks=KeyLocks(),
+            )
+            reopened_snapshots = JsonFileSnapshotStore(
+                root, locks=KeyLocks()
+            )
+            reopened = DurableTurnRunner(
+                repository=reopened_repo,
+                events=reopened_events,
+                llm=ScriptedLLM(responses=[LLMResponse(content="unused")]),
+                tools=_echo_executor(calls),
+                snapshots=reopened_snapshots,
+                owner="worker-reopen",
+                lease_ttl_sec=30.0,
+                heartbeat_interval_sec=0,
+            )
+
+            self.assertIsNotNone(
+                await reopened_repo.load_session(session.session_id)
+            )
+            self.assertIsNotNone(
+                await reopened_repo.load_thread(thread.thread_id)
+            )
+            restored_turn = await reopened_repo.load_turn(turn.turn_id)
+            self.assertEqual(restored_turn.status, "completed")
+            self.assertTrue(
+                await reopened_repo.list_items(thread.thread_id)
+            )
+            intents = await reopened_repo.list_intents(turn.turn_id)
+            self.assertEqual(intents[0].status, "committed")
+            checkpoint = await reopened_repo.load_checkpoint(turn.turn_id)
+            self.assertIsNotNone(checkpoint)
+
+            replay = await reopened.replay(thread.thread_id, 0)
+            self.assertEqual(replay.mode, "snapshot")
+            self.assertGreater(replay.last_seq, 0)
+
+    async def test_large_item_does_not_reset_the_sequence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repository = JsonFileRepository(tmp)
+            first = await repository.append_item(
+                "th-big", "tn-big", "message", {"blob": "x" * 20000}
+            )
+            reopened = JsonFileRepository(tmp)
+            second = await reopened.append_item(
+                "th-big", "tn-big", "message", {"blob": "y" * 20000}
+            )
+            self.assertEqual(first.seq, 1)
+            self.assertEqual(second.seq, 2)
+
+
+class ThreadContextTest(unittest.IsolatedAsyncioTestCase):
+    async def test_next_turn_reuses_thread_history(self):
+        provider = _RecordingProvider(
+            [LLMResponse(content="hi"), LLMResponse(content="again")]
+        )
+        runner, _, _ = _runner(provider)
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        first = await runner.submit(thread.thread_id, "hello")
+        second = await runner.submit(thread.thread_id, "again")
+
+        self.assertEqual((await runner.run_turn(first.turn_id)).status, "completed")
+        self.assertEqual((await runner.run_turn(second.turn_id)).status, "completed")
+
+        second_call = provider.calls[1]
+        contents = [message.content for message in second_call]
+        self.assertIn("hello", contents)
+        self.assertIn("hi", contents)
+        self.assertIn("again", contents)
+
+
+if __name__ == "__main__":
+    unittest.main()
