@@ -386,5 +386,108 @@ class CompactionPolicyTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(policy.events[0].kind, "full")
 
 
+class CompactionSyncTest(unittest.IsolatedAsyncioTestCase):
+    async def test_sync_aligns_a_trimmed_suffix_without_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=_settings(context_window=10_000, full_ratio=0.99),
+                extract_facts=False,
+            )
+            user1 = ChatMessage(role="user", content="first")
+            assistant1 = ChatMessage(role="assistant", content="one")
+            user2 = ChatMessage(role="user", content="second")
+            assistant2 = ChatMessage(role="assistant", content="two")
+            system = ChatMessage(role="system", content="rules")
+
+            await policy.prepare_next_turn(
+                _snapshot((system, user1, assistant1, user2, assistant2))
+            )
+            self.assertEqual(
+                len(
+                    [
+                        entry
+                        for entry in store.branch()
+                        if entry.type == "message"
+                    ]
+                ),
+                4,
+            )
+
+            user3 = ChatMessage(role="user", content="third")
+            assistant3 = ChatMessage(role="assistant", content="three")
+            await policy.prepare_next_turn(
+                _snapshot(
+                    (system, user2, assistant2, user3, assistant3)
+                )
+            )
+            stored = [
+                entry.data.get("content")
+                for entry in store.branch()
+                if entry.type == "message"
+            ]
+            self.assertEqual(
+                stored,
+                ["first", "one", "second", "two", "third", "three"],
+            )
+
+
+class CompactionRestoreTest(unittest.IsolatedAsyncioTestCase):
+    async def test_restore_state_seeds_a_new_store_and_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            messages = (
+                ChatMessage(role="system", content="rules"),
+                ChatMessage(role="user", content="必须使用 Python 实现。"),
+                ChatMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            id="c1", name="read", arguments={"path": "a.py"}
+                        ),
+                    ),
+                ),
+                ChatMessage(
+                    role="tool",
+                    content="y" * 400,
+                    tool_call_id="c1",
+                    name="read",
+                ),
+            )
+            first_store = SessionStore(str(Path(tmp) / "first.jsonl"))
+            first = CompactionPolicy(
+                store=first_store,
+                provider=FauxProvider(lambda messages: "summary"),
+                settings=_settings(),
+            )
+            await first.prepare_next_turn(_snapshot(messages))
+            state = first.export_state()
+            self.assertGreater(state["synced"], 0)
+
+            second_store = SessionStore(str(Path(tmp) / "second.jsonl"))
+            second = CompactionPolicy(
+                store=second_store,
+                provider=FauxProvider(lambda messages: "summary"),
+                settings=_settings(),
+            )
+            second.restore_state(state, messages)
+
+            self.assertEqual(second.export_state(), state)
+            stored = [
+                entry
+                for entry in second_store.branch()
+                if entry.type == "message"
+            ]
+            self.assertEqual(len(stored), state["synced"])
+            self.assertFalse(
+                any(
+                    entry.data.get("role") == "system"
+                    for entry in stored
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

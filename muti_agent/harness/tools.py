@@ -23,6 +23,10 @@ class HarnessToolContext:
     tool_call_id: str
     session_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+    span_id: str | None = None
+    call_index: int = 0
+    call_count: int = 1
+    turn_calls: tuple[ToolCall, ...] = ()
 
 
 @dataclass(frozen=True)

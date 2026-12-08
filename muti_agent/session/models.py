@@ -340,6 +340,8 @@ class TurnCheckpoint:
     turn_index: int
     messages: list[dict[str, Any]] = field(default_factory=list)
     tool_calls: int = 0
+    usage: dict[str, Any] = field(default_factory=dict)
+    compaction: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -351,6 +353,8 @@ class TurnCheckpoint:
             "turn_index": self.turn_index,
             "messages": [dict(message) for message in self.messages],
             "tool_calls": self.tool_calls,
+            "usage": dict(self.usage),
+            "compaction": dict(self.compaction),
             "created_at": self.created_at,
         }
 
@@ -368,6 +372,8 @@ class TurnCheckpoint:
                 if isinstance(message, Mapping)
             ],
             tool_calls=int(data.get("tool_calls", 0)),
+            usage=dict(data.get("usage") or {}),
+            compaction=dict(data.get("compaction") or {}),
             created_at=float(data.get("created_at", time.time())),
         )
 

@@ -30,12 +30,18 @@ from ..core.tools import (
     Tool,
     ToolContext,
     ToolRegistry,
-    ToolResult,
 )
 from ..core.ports import Tracer
+from ..harness import (
+    AgentHarness,
+    HarnessHooks,
+    HarnessLimits,
+    HarnessSpanNames,
+    HarnessToolResult,
+)
+from ..harness.tools import HarnessToolContext
 from .deadline import Deadline
 from .delegation import SubAgentTool
-from .errors import classify_exception
 from .llm import RetryingLLM
 from .runner import ChildAgentRunner
 from .runs import RunHandle, RunRegistry, RunState
@@ -52,19 +58,275 @@ class DirectResponse:
     background_runs: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class _DispatchItem:
-    call: ToolCall
-    agent: AgentDefinition
-    task_objective: str
-    expected_output: str
-    context_summary: str
+class _MainToolExecutor:
+    """One harness tool surface: dispatch tools plus the main agent's own tools."""
 
+    def __init__(
+        self,
+        orchestrator: "DirectOrchestrator",
+        *,
+        principal: Principal,
+        session_id: str,
+        trace_id: str,
+        parent_messages: tuple[ChatMessage, ...],
+        deadline: Deadline,
+        agents: tuple[AgentDefinition, ...],
+        main_tools: dict[str, Tool],
+    ) -> None:
+        self.orchestrator = orchestrator
+        self.principal = principal
+        self.session_id = session_id
+        self.trace_id = trace_id
+        self.parent_messages = parent_messages
+        self.deadline = deadline
+        self.agents = agents
+        self.dispatch_by_name = {
+            agent.dispatch_tool_name(): agent for agent in agents
+        }
+        self.main_tools = main_tools
+        self._lock = asyncio.Lock()
+        self._slots: dict[int, SubAgentResult] = {}
+        self._next_slot = 0
+        self._turn = 0
+        self._accepted: set[str] = set()
+        self._total_dispatches = 0
 
-@dataclass(frozen=True)
-class _MainItem:
-    call: ToolCall
-    tool: Tool
+    def specs(self):
+        specs = [
+            agent.dispatch_tool_spec() for agent in self.agents
+        ]
+        specs.extend(tool.spec for tool in self.main_tools.values())
+        return specs
+
+    def available_names(self) -> str:
+        return (
+            ", ".join(sorted({*self.dispatch_by_name, *self.main_tools}))
+            or "无"
+        )
+
+    def add_result(self, result: SubAgentResult) -> None:
+        slot = self._next_slot
+        self._next_slot += 1
+        self._slots[slot] = result
+
+    def ordered_results(self) -> tuple[SubAgentResult, ...]:
+        return tuple(self._slots[index] for index in sorted(self._slots))
+
+    def known_run_ids(self) -> set[str]:
+        return {
+            result.run_id
+            for result in self._slots.values()
+            if result.run_id
+        }
+
+    async def execute(
+        self, call: ToolCall, context: HarnessToolContext
+    ) -> HarnessToolResult:
+        agent = self.dispatch_by_name.get(call.name)
+        if agent is not None:
+            return await self._dispatch(agent, call, context)
+        tool = self.main_tools.get(call.name)
+        if tool is None:
+            raise KeyError(call.name)
+        return await self._run_main_tool(tool, call, context)
+
+    async def _dispatch(
+        self,
+        agent: AgentDefinition,
+        call: ToolCall,
+        context: HarnessToolContext,
+    ) -> HarnessToolResult:
+        task = DirectOrchestrator._text_argument(
+            call.arguments, "task_objective"
+        )
+        expected = DirectOrchestrator._text_argument(
+            call.arguments, "expected_output"
+        )
+        missing = [
+            name
+            for name, value in (
+                ("task_objective", task),
+                ("expected_output", expected),
+            )
+            if value is None
+        ]
+        if missing:
+            return HarnessToolResult(
+                content="派发参数不完整：" + ", ".join(missing),
+                is_error=True,
+            )
+
+        async with self._lock:
+            accepted = self._accept_dispatch(call, context)
+        if not accepted:
+            return HarnessToolResult(
+                content=(
+                    "超过单轮并行派发上限或本轮总派发上限，"
+                    "未执行该子 Agent。"
+                ),
+                is_error=True,
+            )
+
+        preflight = resolve_launch_contract(
+            agent=agent.name,
+            registry=self.orchestrator.registry,
+            tool_registry=self.orchestrator.tool_registry,
+            config=self.orchestrator.config,
+            principal=self.principal,
+            depth=0,
+        )
+        if not preflight.ok:
+            return HarnessToolResult(
+                content=f"[{preflight.code}] {preflight.message}",
+                is_error=True,
+            )
+
+        await self.orchestrator.events.publish(
+            Event(
+                EventType.DISPATCH_PLANNED,
+                self.trace_id,
+                {
+                    "mode": "direct",
+                    "turn": context.turn,
+                    "agents": [agent.name],
+                },
+                span_id=context.span_id,
+            )
+        )
+
+        child_deadline = self.deadline.child(reserve_sec=1.0)
+        timeout = min(
+            self.orchestrator.config.limits.child_timeout_sec,
+            child_deadline.remaining(),
+        )
+        if self.orchestrator.background and self.orchestrator.runs is not None:
+            request = DispatchRequest(
+                agent=agent.name,
+                task_objective=task or "",
+                expected_output=expected or "",
+                context_summary=DirectOrchestrator._text_argument(
+                    call.arguments, "context_summary"
+                )
+                or "",
+                trace_id=self.trace_id,
+                parent_span_id=context.span_id,
+                depth=1,
+                model=agent.model,
+                context=agent.context,
+                timeout_sec=max(0.001, timeout),
+                parent_messages=self.parent_messages
+                if agent.context == "fork"
+                else (),
+            )
+            try:
+                handle = await self.orchestrator.runs.launch(
+                    request,
+                    principal=self.principal,
+                    session_id=self.session_id,
+                )
+            except Exception as exc:
+                return HarnessToolResult(
+                    content=(
+                        f"后台启动失败：{type(exc).__name__}: "
+                        f"{str(exc)[:200]}"
+                    ),
+                    is_error=True,
+                )
+            self.orchestrator._pending_handles[handle.run_id] = handle
+            return HarnessToolResult(
+                content=json.dumps(
+                    {
+                        "status": "running",
+                        "run_id": handle.run_id,
+                        "agent": agent.name,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        tool_context = self._tool_context(context)
+        async with self.orchestrator._semaphore:
+            tool = SubAgentTool(
+                agent,
+                self.orchestrator.runner,
+                self.orchestrator.config,
+                self.orchestrator.events,
+                self.orchestrator.tracer,
+            )
+            result = await tool.dispatch(
+                task_objective=task or "",
+                expected_output=expected or "",
+                context_summary=DirectOrchestrator._text_argument(
+                    call.arguments, "context_summary"
+                )
+                or "",
+                context=tool_context,
+                deadline=child_deadline,
+            )
+        self.add_result(result)
+        return HarnessToolResult(
+            content=result.to_json(), is_error=result.is_failure
+        )
+
+    def _accept_dispatch(
+        self, call: ToolCall, context: HarnessToolContext
+    ) -> bool:
+        if context.turn != self._turn:
+            self._turn = context.turn
+            dispatch_calls = [
+                candidate
+                for candidate in context.turn_calls
+                if candidate.name in self.dispatch_by_name
+                and DirectOrchestrator._text_argument(
+                    candidate.arguments, "task_objective"
+                )
+                and DirectOrchestrator._text_argument(
+                    candidate.arguments, "expected_output"
+                )
+            ]
+            remaining = max(
+                0,
+                self.orchestrator.config.limits.max_handoffs
+                - self._total_dispatches,
+            )
+            limit = min(
+                self.orchestrator.config.limits.max_parallel_dispatches_per_turn,
+                remaining,
+            )
+            accepted = dispatch_calls[:limit]
+            self._accepted = {candidate.id for candidate in accepted}
+            self._total_dispatches += len(accepted)
+        return call.id in self._accepted
+
+    async def _run_main_tool(
+        self,
+        tool: Tool,
+        call: ToolCall,
+        context: HarnessToolContext,
+    ) -> HarnessToolResult:
+        guard = self.orchestrator._authority_guard(tool)
+        if guard is not None:
+            return HarnessToolResult(content=guard, is_error=True)
+        outcome = await tool.run(call.arguments, self._tool_context(context))
+        return HarnessToolResult(
+            content=outcome.content,
+            is_error=outcome.is_error,
+            exit_code=outcome.exit_code,
+        )
+
+    def _tool_context(self, context: HarnessToolContext) -> ToolContext:
+        return ToolContext(
+            principal=self.principal,
+            session_id=self.session_id,
+            trace_id=self.trace_id,
+            span_id=context.span_id,
+            depth=0,
+            state=self.orchestrator.state,
+            store=self.orchestrator.store,
+            events=self.orchestrator.events,
+            tracer=self.orchestrator.tracer,
+            parent_messages=self.parent_messages,
+        )
 
 
 class DirectOrchestrator:
@@ -83,6 +345,7 @@ class DirectOrchestrator:
         main_tools: tuple[str, ...] = (),
         runs: RunRegistry | None = None,
         background: bool = False,
+        context_hooks: HarnessHooks | None = None,
     ) -> None:
         self.config = config or RuntimeConfig()
         self.config.validate()
@@ -95,6 +358,7 @@ class DirectOrchestrator:
         self.main_tools = tuple(main_tools)
         self.runs = runs
         self.background = bool(background and runs is not None)
+        self.context_hooks = context_hooks
         self._pending_handles: dict[str, RunHandle] = {}
         self.llm = (
             llm
@@ -158,7 +422,7 @@ class DirectOrchestrator:
                 },
             )
         )
-        authorized = self.registry.authorized(request.principal)
+        authorized = tuple(self.registry.authorized(request.principal))
         if len(authorized) > self.config.direct_agent_limit:
             return await self._finish(
                 f"当前授权 Agent 数量为 {len(authorized)}，超过 direct 模式上限 "
@@ -171,9 +435,8 @@ class DirectOrchestrator:
                 failed=True,
             )
 
-        results: list[SubAgentResult] = []
         try:
-            main_tools = self._main_tool_map()
+            base_tools = self._main_tool_map()
         except ValueError as exc:
             return await self._finish(
                 f"主 Agent 工具配置错误：{exc}",
@@ -184,12 +447,14 @@ class DirectOrchestrator:
                 started,
                 failed=True,
             )
-        main_tools.update(self._background_tools(results))
 
-        dispatch_by_name = {
-            agent.dispatch_tool_name(): agent for agent in authorized
+        dispatch_names = {
+            agent.dispatch_tool_name() for agent in authorized
         }
-        collisions = set(main_tools).intersection(dispatch_by_name)
+        reserved = set(dispatch_names)
+        if self.background and self.runs is not None:
+            reserved.update({"bg_wait", "run_status"})
+        collisions = set(base_tools).intersection(reserved)
         if collisions:
             return await self._finish(
                 "工具名冲突：" + ", ".join(sorted(collisions)),
@@ -200,9 +465,6 @@ class DirectOrchestrator:
                 started,
                 failed=True,
             )
-
-        specs = [agent.dispatch_tool_spec() for agent in authorized]
-        specs.extend(tool.spec for tool in main_tools.values())
 
         history = [
             message
@@ -218,289 +480,97 @@ class DirectOrchestrator:
         ]
 
         deadline = Deadline.after(self.config.limits.orchestrator_timeout_sec)
-        usage = Usage()
-        total_dispatches = 0
-
-        async with self.tracer.span(
-            "main_agent.loop",
-            trace_id=trace_id,
-            span_type="agent",
+        executor = _MainToolExecutor(
+            self,
+            principal=request.principal,
             session_id=request.session_id,
-            agents=[agent.name for agent in authorized],
-        ) as span:
-            root_context = ToolContext(
-                principal=request.principal,
-                session_id=request.session_id,
-                trace_id=trace_id,
-                span_id=span.span_id,
-                depth=0,
-                state=self.state,
-                store=self.store,
-                events=self.events,
-                tracer=self.tracer,
-                parent_messages=request.chat_history,
-            )
+            trace_id=trace_id,
+            parent_messages=request.chat_history,
+            deadline=deadline,
+            agents=authorized,
+            main_tools=base_tools,
+        )
+        executor.main_tools.update(self._background_tools(executor))
 
-            for turn in range(1, self.config.limits.main_agent_max_turns + 1):
-                try:
-                    async with self.tracer.span(
-                        "llm.complete",
-                        trace_id=trace_id,
-                        span_type="llm",
-                        agent="main",
-                        **{"gen_ai.request.model": None},
-                    ) as llm_span:
-                        response = await self.llm.complete(messages, tools=specs)
-                        llm_span.add_usage(response.usage)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    decision = classify_exception(exc)
-                    return await self._finish(
-                        f"主 Agent LLM 调用失败（{decision.kind.value}）："
-                        f"{type(exc).__name__}: {str(exc)[:200]}",
-                        trace_id,
-                        tuple(results),
-                        usage,
-                        turn,
-                        started,
-                        failed=True,
-                    )
+        harness = AgentHarness(
+            llm=self.llm,
+            tools=executor,
+            limits=HarnessLimits(
+                max_turns=self.config.limits.main_agent_max_turns,
+                max_tool_calls=None,
+                tool_timeout_sec=self.config.tool_timeout_sec,
+            ),
+            hooks=self.context_hooks,
+            tracer=self.tracer,
+            span_names=HarnessSpanNames(
+                run="main_agent.loop",
+                llm="llm.complete",
+                tool="tool.{name}",
+            ),
+            run_span_attributes={
+                "session_id": request.session_id,
+                "agents": [agent.name for agent in authorized],
+            },
+            tool_span_attributes={"agent": "main"},
+            status_attributes={
+                "max_turns": {"qiagent.circuit_breaker": "max_turns"},
+                "timeout": {"qiagent.circuit_breaker": "timeout"},
+            },
+            unknown_tool_message=lambda name: (
+                f"未知或未授权工具：{name}。可用工具："
+                f"{executor.available_names()}"
+            ),
+            tool_execution="parallel",
+        )
+        result = await harness.run(messages, trace_id=trace_id)
+        results = executor.ordered_results()
 
-                usage = usage + response.usage
-                span.add_usage(response.usage)
-                span.set_attribute("qiagent.step", turn)
-
-                if not response.tool_calls:
-                    text = response.content.strip()
-                    if not text:
-                        return await self._finish(
-                            "主 Agent 返回空回答，按失败处理。",
-                            trace_id,
-                            tuple(results),
-                            usage,
-                            turn,
-                            started,
-                            failed=True,
-                        )
-                    text = self._ensure_failures_visible(text, results)
-                    self._record_dispatch_state(results)
-                    return await self._finish(
-                        text, trace_id, tuple(results), usage, turn, started
-                    )
-
-                messages.append(
-                    ChatMessage(
-                        role="assistant",
-                        content=response.content,
-                        tool_calls=response.tool_calls,
-                    )
+        if result.status == "completed":
+            text = (
+                result.final_message.content if result.final_message else ""
+            ).strip()
+            if not text:
+                return await self._finish(
+                    "主 Agent 返回空回答，按失败处理。",
+                    trace_id,
+                    results,
+                    result.usage,
+                    result.turns,
+                    started,
+                    failed=True,
                 )
-                call_outputs: dict[str, str] = {}
-                pending_dispatches: list[_DispatchItem] = []
-                pending_main: list[_MainItem] = []
-
-                for call in response.tool_calls:
-                    agent = dispatch_by_name.get(call.name)
-                    if agent is not None:
-                        task = self._text_argument(call.arguments, "task_objective")
-                        expected = self._text_argument(
-                            call.arguments, "expected_output"
-                        )
-                        missing = [
-                            name
-                            for name, value in (
-                                ("task_objective", task),
-                                ("expected_output", expected),
-                            )
-                            if value is None
-                        ]
-                        if missing:
-                            call_outputs[call.id] = (
-                                "派发参数不完整：" + ", ".join(missing)
-                            )
-                            continue
-                        pending_dispatches.append(
-                            _DispatchItem(
-                                call=call,
-                                agent=agent,
-                                task_objective=task or "",
-                                expected_output=expected or "",
-                                context_summary=self._text_argument(
-                                    call.arguments, "context_summary"
-                                )
-                                or "",
-                            )
-                        )
-                        continue
-                    tool = main_tools.get(call.name)
-                    if tool is not None:
-                        pending_main.append(_MainItem(call, tool))
-                        continue
-                    call_outputs[call.id] = (
-                        f"未知或未授权工具：{call.name}。可用工具："
-                        + (
-                            ", ".join(sorted({*dispatch_by_name, *main_tools}))
-                            or "无"
-                        )
-                    )
-
-                remaining = max(
-                    0, self.config.limits.max_handoffs - total_dispatches
-                )
-                parallel_limit = min(
-                    self.config.limits.max_parallel_dispatches_per_turn,
-                    remaining,
-                )
-                accepted = pending_dispatches[:parallel_limit]
-                for overflow in pending_dispatches[parallel_limit:]:
-                    call_outputs[overflow.call.id] = (
-                        "超过单轮并行派发上限或本轮总派发上限，未执行该子 Agent。"
-                    )
-                total_dispatches += len(accepted)
-
-                launchable: list[_DispatchItem] = []
-                for item in accepted:
-                    preflight = resolve_launch_contract(
-                        agent=item.agent.name,
-                        registry=self.registry,
-                        tool_registry=self.tool_registry,
-                        config=self.config,
-                        principal=request.principal,
-                        depth=0,
-                    )
-                    if not preflight.ok:
-                        call_outputs[item.call.id] = (
-                            f"[{preflight.code}] {preflight.message}"
-                        )
-                        continue
-                    launchable.append(item)
-
-                if launchable:
-                    await self.events.publish(
-                        Event(
-                            EventType.DISPATCH_PLANNED,
-                            trace_id,
-                            {
-                                "mode": "direct",
-                                "turn": turn,
-                                "agents": [item.agent.name for item in launchable],
-                            },
-                            span_id=span.span_id,
-                        )
-                    )
-
-                for item in pending_main:
-                    outcome = await self._execute_main_tool(item, root_context)
-                    call_outputs[item.call.id] = outcome.content
-
-                if launchable and self.background and self.runs is not None:
-                    child_deadline = deadline.child(reserve_sec=1.0)
-                    for item in launchable:
-                        timeout = min(
-                            self.config.limits.child_timeout_sec,
-                            child_deadline.remaining(),
-                        )
-                        child_request = DispatchRequest(
-                            agent=item.agent.name,
-                            task_objective=item.task_objective,
-                            expected_output=item.expected_output,
-                            context_summary=item.context_summary,
-                            trace_id=trace_id,
-                            parent_span_id=span.span_id,
-                            depth=1,
-                            model=item.agent.model,
-                            context=item.agent.context,
-                            timeout_sec=max(0.001, timeout),
-                            parent_messages=root_context.parent_messages
-                            if item.agent.context == "fork"
-                            else (),
-                        )
-                        try:
-                            handle = await self.runs.launch(
-                                child_request,
-                                principal=request.principal,
-                                session_id=request.session_id,
-                            )
-                        except Exception as exc:
-                            call_outputs[item.call.id] = (
-                                f"后台启动失败：{type(exc).__name__}: "
-                                f"{str(exc)[:200]}"
-                            )
-                            continue
-                        self._pending_handles[handle.run_id] = handle
-                        call_outputs[item.call.id] = json.dumps(
-                            {
-                                "status": "running",
-                                "run_id": handle.run_id,
-                                "agent": item.agent.name,
-                            },
-                            ensure_ascii=False,
-                        )
-                elif launchable:
-                    child_deadline = deadline.child(reserve_sec=1.0)
-
-                    async def _launch(item: _DispatchItem) -> SubAgentResult:
-                        async with self._semaphore:
-                            tool = SubAgentTool(
-                                item.agent,
-                                self.runner,
-                                self.config,
-                                self.events,
-                                self.tracer,
-                            )
-                            return await tool.dispatch(
-                                task_objective=item.task_objective,
-                                expected_output=item.expected_output,
-                                context_summary=item.context_summary,
-                                context=root_context,
-                                deadline=child_deadline,
-                            )
-
-                    raw = await asyncio.gather(
-                        *(_launch(item) for item in launchable),
-                        return_exceptions=True,
-                    )
-                    for item, item_result in zip(launchable, raw):
-                        if isinstance(item_result, BaseException):
-                            result = SubAgentResult.failure(
-                                f"派发异常：{type(item_result).__name__}: "
-                                f"{str(item_result)[:200]}",
-                                "INTERNAL_ERROR",
-                                trace_id=trace_id,
-                                agent=item.agent.name,
-                            )
-                        else:
-                            result = item_result
-                        results.append(result)
-                        call_outputs[item.call.id] = result.to_json()
-
-                for call in response.tool_calls:
-                    messages.append(
-                        ChatMessage(
-                            role="tool",
-                            content=call_outputs.get(
-                                call.id, "工具未执行（无结果）。"
-                            ),
-                            tool_call_id=call.id,
-                            name=call.name,
-                        )
-                    )
-
-            span.set_attribute("qiagent.circuit_breaker", "max_turns")
+            text = self._ensure_failures_visible(text, list(results))
+            self._record_dispatch_state(list(results))
             return await self._finish(
-                f"主 Agent 达到最大轮次 "
-                f"{self.config.limits.main_agent_max_turns}，未得到最终回答。",
+                text,
                 trace_id,
-                tuple(results),
-                usage,
-                self.config.limits.main_agent_max_turns,
+                results,
+                result.usage,
+                result.turns,
                 started,
-                failed=True,
             )
+
+        if result.status == "max_turns":
+            text = (
+                f"主 Agent 达到最大轮次 "
+                f"{self.config.limits.main_agent_max_turns}，未得到最终回答。"
+            )
+        elif result.status == "timeout":
+            text = "主 Agent 运行超时，未得到最终回答。"
+        else:
+            text = result.error or f"主 Agent 运行结束：{result.status}"
+        return await self._finish(
+            text,
+            trace_id,
+            results,
+            result.usage,
+            result.turns,
+            started,
+            failed=True,
+        )
 
     def _background_tools(
-        self, results: list[SubAgentResult]
+        self, executor: _MainToolExecutor
     ) -> dict[str, Tool]:
         if not self.background or self.runs is None:
             return {}
@@ -531,10 +601,10 @@ class DirectOrchestrator:
                 run_ids, timeout=max(0.001, timeout)
             )
             payload = []
-            known = {result.run_id for result in results if result.run_id}
+            known = executor.known_run_ids()
             for state in states:
                 if state.result is not None and state.run_id not in known:
-                    results.append(state.result)
+                    executor.add_result(state.result)
                     known.add(state.run_id)
                 payload.append(
                     {
@@ -546,9 +616,11 @@ class DirectOrchestrator:
                         else None,
                     }
                 )
-                if (
-                    state.status
-                    in ("completed", "failed", "stopped", "timed_out")
+                if state.status in (
+                    "completed",
+                    "failed",
+                    "stopped",
+                    "timed_out",
                 ):
                     self._pending_handles.pop(state.run_id, None)
             return json.dumps(payload, ensure_ascii=False)
@@ -615,48 +687,6 @@ class DirectOrchestrator:
             except KeyError as exc:
                 raise ValueError(f"主 Agent 声明了未注册工具：{name}") from exc
         return tools
-
-    async def _execute_main_tool(
-        self, item: _MainItem, context: ToolContext
-    ) -> ToolResult:
-        async with self.tracer.span(
-            f"tool.{item.call.name}",
-            trace_id=context.trace_id,
-            span_type="tool",
-            tool_name=item.call.name,
-            tool_call_id=item.call.id,
-            agent="main",
-        ) as tool_span:
-            guard = self._authority_guard(item.tool)
-            if guard is not None:
-                tool_span.set_status("ERROR", guard)
-                return ToolResult(content=guard, is_error=True)
-            try:
-                outcome = await asyncio.wait_for(
-                    item.tool.run(item.call.arguments, context),
-                    timeout=self.config.tool_timeout_sec,
-                )
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                tool_span.set_status("TIMEOUT", "tool timeout")
-                return ToolResult(
-                    content=f"工具 {item.call.name} 超时。", is_error=True
-                )
-            except Exception as exc:
-                tool_span.set_status(
-                    "ERROR", f"{type(exc).__name__}: {str(exc)[:200]}"
-                )
-                return ToolResult(
-                    content=(
-                        f"工具 {item.call.name} 执行失败："
-                        f"{type(exc).__name__}: {str(exc)[:200]}"
-                    ),
-                    is_error=True,
-                )
-            if outcome.is_error:
-                tool_span.set_status("ERROR", outcome.content[:200])
-            return outcome
 
     def _authority_guard(self, tool: Tool) -> str | None:
         action = tool.authority_action

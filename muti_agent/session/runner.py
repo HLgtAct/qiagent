@@ -25,7 +25,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ..core.llm import LLMProvider
-from ..core.models import ChatMessage, ToolSpec
+from ..core.models import ChatMessage, ToolSpec, Usage
+from ..harness.context import CompactionPolicy
 from ..harness.events import HarnessEvent
 from ..harness.loop import (
     AgentHarness,
@@ -33,6 +34,7 @@ from ..harness.loop import (
     HarnessLimits,
     HarnessResult,
     TurnSnapshot,
+    compose_hooks,
 )
 from ..harness.tools import HarnessToolContext, HarnessToolResult, ToolExecutor
 from .errors import (
@@ -207,6 +209,7 @@ class DurableTurnRunner:
             ]
             | None
         ) = None,
+        compaction: CompactionPolicy | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.repository = repository
@@ -229,6 +232,7 @@ class DurableTurnRunner:
         self.run_timeout_sec = run_timeout_sec
         self.context_projector = context_projector
         self.transform_messages = transform_messages
+        self.compaction = compaction
         self.journal = ToolIntentJournal(repository)
         self.gateway = ReplayGateway(events, self.snapshots)
         self.snapshotter = ThreadSnapshotter(
@@ -477,6 +481,20 @@ class DurableTurnRunner:
                     ChatMessage(role="user", content=turn.input_text)
                 )
 
+            initial_usage = (
+                Usage.from_dict(checkpoint.usage)
+                if checkpoint is not None and checkpoint.usage
+                else Usage()
+            )
+            if (
+                self.compaction is not None
+                and checkpoint is not None
+                and checkpoint.compaction
+            ):
+                self.compaction.restore_state(
+                    checkpoint.compaction, messages
+                )
+
             remaining_turns = turn.max_turns - base_turn_index
             limits = HarnessLimits(
                 max_turns=max(1, remaining_turns),
@@ -516,12 +534,17 @@ class DurableTurnRunner:
                 recorder=recorder,
                 base_turn_index=base_turn_index,
             )
+            if self.compaction is not None:
+                # Compaction runs first so the checkpoint records the cursor
+                # that the next LLM call will actually use.
+                hooks = compose_hooks(self.compaction.as_hooks(), hooks)
             harness = AgentHarness(
                 llm=self.llm,
                 tools=executor,
                 limits=limits,
                 hooks=hooks,
                 event_sink=recorder,
+                initial_usage=initial_usage,
             )
 
             result: HarnessResult | None
@@ -821,6 +844,12 @@ class DurableTurnRunner:
                     message.to_dict() for message in snapshot.messages
                 ],
                 tool_calls=recorder.tool_calls_seen,
+                usage=snapshot.usage.to_dict(),
+                compaction=(
+                    self.compaction.export_state()
+                    if self.compaction is not None
+                    else {}
+                ),
             )
             try:
                 await self.repository.save_checkpoint(checkpoint)
@@ -1018,6 +1047,12 @@ class DurableTurnRunner:
                     recorder.tool_calls_seen
                     if recorder is not None
                     else base_tool_calls
+                ),
+                usage=result.usage.to_dict(),
+                compaction=(
+                    self.compaction.export_state()
+                    if self.compaction is not None
+                    else {}
                 ),
             )
             try:

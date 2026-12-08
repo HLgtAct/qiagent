@@ -14,12 +14,17 @@ from .context import CompactionEvent, CompactionPolicy
 from .events import EventSink, HarnessEvent, HarnessEventType
 from .loop import (
     AgentHarness,
+    BeforeLLM,
+    BeforeLLMResult,
     HarnessHooks,
     HarnessLimits,
     HarnessResult,
+    HarnessSpanNames,
     HarnessStatus,
+    HarnessStop,
     TurnPatch,
     TurnSnapshot,
+    compose_hooks,
 )
 from .tools import (
     FunctionToolExecutor,
@@ -30,6 +35,8 @@ from .tools import (
 
 __all__ = [
     "AgentHarness",
+    "BeforeLLM",
+    "BeforeLLMResult",
     "CompactionEvent",
     "CompactionPolicy",
     "EventSink",
@@ -39,11 +46,14 @@ __all__ = [
     "HarnessHooks",
     "HarnessLimits",
     "HarnessResult",
+    "HarnessSpanNames",
     "HarnessStatus",
+    "HarnessStop",
     "HarnessToolContext",
     "HarnessToolResult",
     "ToolExecutor",
     "ToolRegistryExecutor",
     "TurnPatch",
     "TurnSnapshot",
+    "compose_hooks",
 ]

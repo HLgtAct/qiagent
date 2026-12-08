@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,6 +87,52 @@ class CompactionPolicy:
     def as_hooks(self) -> HarnessHooks:
         return HarnessHooks(prepare_next_turn=self.prepare_next_turn)
 
+    def export_state(self) -> dict[str, Any]:
+        """Cursor persisted in a turn checkpoint so resume does not re-sync."""
+
+        return {
+            "synced": self._synced,
+            "user_count": self._user_count,
+        }
+
+    def restore_state(
+        self, state: Mapping[str, Any], messages: Sequence[Any]
+    ) -> None:
+        """Align the policy with a resumed transcript.
+
+        If the durable ``SessionStore`` was lost while the checkpoint survived,
+        the message prefix is replayed into it so the ledger stays complete.
+        """
+        self._system_messages = [
+            message for message in messages if message.role == "system"
+        ]
+        non_system = [
+            message for message in messages if message.role != "system"
+        ]
+        self._tool_calls = {}
+        for message in non_system:
+            if message.role == "assistant":
+                for call in message.tool_calls:
+                    self._tool_calls[call.id] = (
+                        call.name,
+                        dict(call.arguments),
+                    )
+        self.view = replay(self.store.fact_records())
+        requested = max(0, int(state.get("synced", 0) or 0))
+        synced = min(requested, len(non_system))
+        existing = sum(
+            1 for entry in self.store.branch() if entry.type == "message"
+        )
+        if existing < synced:
+            for message in non_system[existing:synced]:
+                entry_id = self.store.append("message", message.to_dict())
+                if self.extract_facts:
+                    self._extract(message, entry_id)
+        self._synced = synced
+        self._user_count = max(
+            self._user_count, int(state.get("user_count", 0) or 0)
+        )
+
     async def prepare_next_turn(
         self, snapshot: TurnSnapshot
     ) -> TurnPatch | None:
@@ -147,19 +194,39 @@ class CompactionPolicy:
         non_system = [
             message for message in messages if message.role != "system"
         ]
-        for message in non_system[self._synced :]:
-            entry_id = self.store.append(
-                "message", message.to_dict()
-            )
+        stored = [
+            dict(entry.data)
+            for entry in self.store.branch()
+            if entry.type == "message"
+        ]
+        incoming = [message.to_dict() for message in non_system]
+        # The harness transcript may be a suffix of the stored history when a
+        # context projector trims old messages. Align on the stored tail instead
+        # of assuming the incoming list starts at the first stored entry.
+        overlap = 0
+        for k in range(min(len(incoming), len(stored)), 0, -1):
+            if incoming[:k] == stored[-k:]:
+                overlap = k
+                break
+
+        self._tool_calls = {}
+        for message in non_system:
             if message.role == "assistant":
                 for call in message.tool_calls:
                     self._tool_calls[call.id] = (
                         call.name,
                         dict(call.arguments),
                     )
+        self._user_count = sum(
+            1 for message in stored if message.get("role") == "user"
+        )
+        for message in non_system[overlap:]:
+            entry_id = self.store.append(
+                "message", message.to_dict()
+            )
             if self.extract_facts:
                 self._extract(message, entry_id)
-        self._synced = len(non_system)
+        self._synced = len(stored) + (len(non_system) - overlap)
 
     def _extract(self, message: ChatMessage, entry_id: str) -> None:
         if message.role == "user":

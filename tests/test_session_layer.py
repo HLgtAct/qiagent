@@ -6,9 +6,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from agent_memory.compaction import CompactionSettings
+from agent_memory.provider import FauxProvider
+from agent_memory.session import SessionStore
+
 from muti_agent.core.llm import LLMResponse, ScriptedLLM
-from muti_agent.core.models import ToolCall
-from muti_agent.harness import FunctionToolExecutor
+from muti_agent.core.models import ToolCall, Usage
+from muti_agent.harness import CompactionPolicy, FunctionToolExecutor
 from muti_agent.harness.tools import HarnessToolContext
 from muti_agent.session import (
     ClientCursor,
@@ -803,6 +807,168 @@ class ThreadContextTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hello", contents)
         self.assertIn("hi", contents)
         self.assertIn("again", contents)
+
+
+class CheckpointStateTest(unittest.IsolatedAsyncioTestCase):
+    async def test_checkpoint_records_cumulative_usage(self):
+        runner, repository, _ = _runner(
+            ScriptedLLM(
+                responses=[
+                    LLMResponse(
+                        content="done",
+                        usage=Usage(input_tokens=4, output_tokens=2),
+                    )
+                ]
+            )
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "hello")
+        outcome = await runner.run_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "completed")
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertEqual(checkpoint.usage["input_tokens"], 4)
+        self.assertEqual(checkpoint.usage["output_tokens"], 2)
+
+    async def test_compaction_is_composed_and_checkpointed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "memory.jsonl"))
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "compacted narrative"),
+                settings=CompactionSettings(
+                    context_window=80,
+                    reserve_tokens=4,
+                    keep_recent_tokens=5,
+                    full_ratio=0.2,
+                    micro_ratio=0.9,
+                    micro_keep_groups=1,
+                    enable_llm_claims=False,
+                    tool_result_truncate_chars=50,
+                ),
+            )
+            executor = FunctionToolExecutor()
+
+            async def echo(arguments, context):
+                return "z" * 400
+
+            executor.register(
+                name="echo",
+                description="echo",
+                parameters={
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+                handler=echo,
+            )
+            provider = ScriptedLLM(
+                responses=[
+                    LLMResponse(
+                        content="",
+                        tool_calls=(_tool_call(),),
+                        usage=Usage(input_tokens=2, output_tokens=1),
+                    ),
+                    LLMResponse(
+                        content="done",
+                        usage=Usage(input_tokens=3, output_tokens=2),
+                    ),
+                ]
+            )
+            runner, repository, _ = _runner(
+                provider, executor, compaction=policy
+            )
+            session = await runner.create_session()
+            thread = await runner.create_thread(session.session_id)
+            turn = await runner.submit(thread.thread_id, "long " + "q" * 200)
+            outcome = await runner.run_turn(turn.turn_id)
+
+            self.assertEqual(outcome.status, "completed")
+            self.assertTrue(policy.events)
+            checkpoint = await repository.load_checkpoint(turn.turn_id)
+            self.assertGreater(checkpoint.compaction["synced"], 0)
+            self.assertEqual(checkpoint.usage["input_tokens"], 5)
+            self.assertEqual(checkpoint.usage["output_tokens"], 3)
+
+    async def test_resume_restores_usage_and_compaction_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "memory.jsonl")
+
+            def build_policy() -> CompactionPolicy:
+                return CompactionPolicy(
+                    store=SessionStore(path),
+                    provider=FauxProvider(
+                        lambda messages: "compacted narrative"
+                    ),
+                    settings=CompactionSettings(
+                        context_window=80,
+                        reserve_tokens=4,
+                        keep_recent_tokens=5,
+                        full_ratio=0.2,
+                        micro_ratio=0.9,
+                        micro_keep_groups=1,
+                        enable_llm_claims=False,
+                        tool_result_truncate_chars=50,
+                    ),
+                )
+
+            executor = FunctionToolExecutor()
+
+            async def echo(arguments, context):
+                return "z" * 400
+
+            executor.register(
+                name="echo",
+                description="echo",
+                parameters={
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+                handler=echo,
+            )
+            crash_provider = _CrashOnNthCall(
+                LLMResponse(
+                    content="",
+                    tool_calls=(_tool_call(),),
+                    usage=Usage(input_tokens=2, output_tokens=1),
+                ),
+                crash_on=2,
+            )
+            runner, repository, events = _runner(
+                crash_provider, executor, compaction=build_policy()
+            )
+            session = await runner.create_session()
+            thread = await runner.create_thread(session.session_id)
+            turn = await runner.submit(thread.thread_id, "long " + "q" * 200)
+
+            with self.assertRaises(SimulatedCrash):
+                await runner.run_turn(turn.turn_id)
+
+            checkpoint = await repository.load_checkpoint(turn.turn_id)
+            self.assertEqual(checkpoint.usage["input_tokens"], 2)
+            self.assertGreater(checkpoint.compaction["synced"], 0)
+
+            resumed, _, _ = _runner(
+                ScriptedLLM(
+                    responses=[
+                        LLMResponse(
+                            content="recovered",
+                            usage=Usage(input_tokens=3, output_tokens=2),
+                        )
+                    ]
+                ),
+                executor,
+                repository=repository,
+                events=events,
+                owner="worker-2",
+                compaction=build_policy(),
+            )
+            outcome = await resumed.recover_turn(turn.turn_id)
+
+            self.assertEqual(outcome.status, "completed")
+            final = await repository.load_checkpoint(turn.turn_id)
+            self.assertEqual(final.usage["input_tokens"], 5)
+            self.assertEqual(final.usage["output_tokens"], 3)
 
 
 if __name__ == "__main__":

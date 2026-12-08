@@ -1,6 +1,7 @@
 """Tests for the child-agent runtime: delegation, runner, retries, tracing."""
 
 import asyncio
+import tempfile
 import unittest
 
 from observability.tracing import MemorySpanSink, SpanExporter, set_default_exporter
@@ -24,13 +25,14 @@ from muti_agent.core import (
     ToolResult,
     Usage,
 )
-from muti_agent.core.config import Limits
+from muti_agent.core.config import BudgetLimit, Limits, UsageBudget
 from muti_agent.runtime import (
     Deadline,
     ErrorKind,
     NoopTracer,
     ObservabilityTracer,
     RetryingLLM,
+    RunControl,
     SubAgentTool,
     classify_exception,
 )
@@ -366,6 +368,54 @@ class DeadlineTest(unittest.TestCase):
         child = deadline.child(1)
         self.assertLess(child.remaining(), deadline.remaining())
         self.assertTrue(Deadline.after(0).expired())
+
+
+class HarnessAdoptionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_usage_budget_stops_before_the_next_llm_call(self):
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(ToolCall(id="c1", name="echo", arguments={"q": "x"}),),
+                    usage=Usage(input_tokens=5),
+                ),
+                LLMResponse(content="must not be used"),
+            ]
+        )
+        runner, agent = _runner(
+            provider,
+            config=RuntimeConfig(
+                limits=Limits(max_retries=0),
+                usage_budget=UsageBudget(
+                    tokens=BudgetLimit(hard=1)
+                ),
+            ),
+        )
+        result = await runner.run(
+            _request(agent.name), principal=_principal(), session_id="s-1"
+        )
+
+        self.assertFalse(result.is_success)
+        self.assertEqual(result.error_code, "USAGE_BUDGET_EXHAUSTED")
+        self.assertEqual(result.child_status, "tool_budget_exhausted")
+
+    async def test_control_stop_is_applied_before_first_llm_call(self):
+        provider = ScriptedLLM(
+            responses=[LLMResponse(content="must not be used")]
+        )
+        runner, agent = _runner(provider)
+        with tempfile.TemporaryDirectory() as tmp:
+            control = RunControl(tmp)
+            control.request_stop("operator stop")
+            result = await runner.run(
+                _request(agent.name),
+                principal=_principal(),
+                session_id="s-1",
+                control=control,
+            )
+
+        self.assertEqual(result.error_code, "RUN_STOPPED")
+        self.assertEqual(result.child_status, "cancelled")
 
 
 if __name__ == "__main__":

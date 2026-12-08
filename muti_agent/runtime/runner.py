@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from ..agents.registry import AgentRegistry
 from ..core.config import RuntimeConfig
@@ -31,12 +31,21 @@ from ..core.tools import (
     ToolBudgetTracker,
     ToolContext,
     ToolRegistry,
-    ToolResult,
 )
 from ..core.ports import Tracer
+from ..harness import (
+    AgentHarness,
+    BeforeLLMResult,
+    HarnessHooks,
+    HarnessLimits,
+    HarnessSpanNames,
+    HarnessStop,
+    HarnessToolResult,
+    compose_hooks,
+)
+from ..harness.tools import HarnessToolContext
 from .control import RunControl
 from .delegation import ChildDispatcher
-from .errors import classify_exception
 from .llm import RetryingLLM
 
 
@@ -44,11 +53,85 @@ class AgentConfigurationError(Exception):
     pass
 
 
-@dataclass
-class _Counters:
-    tool_calls: int = 0
-    mutations: int = 0
-    consecutive_failures: int = 0
+class _ChildToolExecutor:
+    """Bind agent tools to the harness while keeping policy in the runner."""
+
+    def __init__(
+        self,
+        runner: "ChildAgentRunner",
+        *,
+        agent: AgentDefinition,
+        principal: Principal,
+        session_id: str,
+        trace_id: str,
+        depth: int,
+        parent_messages: tuple[ChatMessage, ...],
+    ) -> None:
+        self.runner = runner
+        self.agent = agent
+        self.principal = principal
+        self.session_id = session_id
+        self.trace_id = trace_id
+        self.depth = depth
+        self.parent_messages = parent_messages
+        self.tools = runner._child_tools(agent)
+        self.budget = ToolBudgetTracker(runner.config.tool_budget)
+        self.mutations = 0
+        self.consecutive_failures = 0
+
+    def specs(self):
+        return tuple(tool.spec for tool in self.tools.values())
+
+    async def execute(
+        self, call: ToolCall, context: HarnessToolContext
+    ) -> HarnessToolResult:
+        tool = self.tools.get(call.name)
+        if tool is None:
+            raise KeyError(call.name)
+
+        guard = self.runner._authority_guard(tool)
+        if guard is not None:
+            return HarnessToolResult(content=guard, is_error=True)
+
+        tool_context = ToolContext(
+            principal=self.principal,
+            session_id=self.session_id,
+            trace_id=self.trace_id,
+            span_id=context.span_id,
+            depth=self.depth,
+            state=self.runner.state,
+            store=self.runner.store,
+            events=self.runner.events,
+            tracer=self.runner.tracer,
+            parent_messages=self.parent_messages,
+        )
+        outcome = await tool.run(call.arguments, tool_context)
+        signal = self.budget.record(call.name)
+        if signal is BudgetSignal.SOFT_EXCEEDED:
+            await self.runner._attention(
+                self.agent,
+                self.trace_id,
+                context.span_id,
+                "tool_budget_soft_exceeded",
+            )
+        if outcome.is_error:
+            self.consecutive_failures += 1
+            if self.consecutive_failures >= 3:
+                await self.runner._attention(
+                    self.agent,
+                    self.trace_id,
+                    context.span_id,
+                    "consecutive_tool_failures",
+                )
+        else:
+            self.consecutive_failures = 0
+            if tool.mutation:
+                self.mutations += 1
+        return HarnessToolResult(
+            content=outcome.content,
+            is_error=outcome.is_error,
+            exit_code=outcome.exit_code,
+        )
 
 
 class ChildAgentRunner(ChildDispatcher):
@@ -63,6 +146,7 @@ class ChildAgentRunner(ChildDispatcher):
         events: EventBus,
         store: ArtifactStore,
         state: SharedState,
+        context_hooks: HarnessHooks | None = None,
     ) -> None:
         self.llm = (
             llm
@@ -80,6 +164,7 @@ class ChildAgentRunner(ChildDispatcher):
         self.events = events
         self.store = store
         self.state = state
+        self.context_hooks = context_hooks
 
     async def run(
         self,
@@ -157,7 +242,15 @@ class ChildAgentRunner(ChildDispatcher):
     ) -> SubAgentResult:
         started = time.monotonic()
         try:
-            tools = self._child_tools(agent)
+            executor = _ChildToolExecutor(
+                self,
+                agent=agent,
+                principal=principal,
+                session_id=session_id,
+                trace_id=trace_id,
+                depth=request.depth,
+                parent_messages=request.parent_messages,
+            )
         except AgentConfigurationError as exc:
             return SubAgentResult.failure(
                 f"Agent 配置错误：{exc}",
@@ -168,269 +261,143 @@ class ChildAgentRunner(ChildDispatcher):
                 agent=agent.name,
             )
 
-        async with self.tracer.span(
-            "child.run",
-            trace_id=trace_id,
-            parent=request.parent_span_id,
-            span_type="agent",
-            session_id=session_id,
-            agent=agent.name,
-            depth=request.depth,
-        ) as span:
-            messages = build_child_messages(agent.system_prompt, request)
-            specs = [tool.spec for tool in tools.values()]
-            budget = ToolBudgetTracker(self.config.tool_budget)
-            usage = Usage()
-            counters = _Counters()
-            turns = 0
-            usage_warned = False
+        messages = build_child_messages(agent.system_prompt, request)
+        warned = {"usage": False}
+        pending_steer: list[ChatMessage] = []
 
-            context = ToolContext(
-                principal=principal,
-                session_id=session_id,
-                trace_id=trace_id,
-                span_id=span.span_id,
-                depth=request.depth,
-                state=self.state,
-                store=self.store,
-                events=self.events,
-                tracer=self.tracer,
-                parent_messages=request.parent_messages,
-            )
-
-            while turns < agent.max_turns:
-                if control is not None and not await self._apply_control(
-                    control, agent, trace_id, span.span_id, messages
-                ):
-                    span.set_attribute("qiagent.circuit_breaker", "stopped")
-                    return SubAgentResult.failure(
-                        "运行已被停止。",
-                        "RUN_STOPPED",
-                        child_status="cancelled",
-                        usage=replace(
-                            usage, turns=turns, tool_calls=counters.tool_calls
-                        ),
-                        trace_id=trace_id,
-                        run_id=run_id,
-                        agent=agent.name,
-                    )
-                if self._usage_exhausted(usage):
-                    span.set_attribute("qiagent.circuit_breaker", "usage_budget")
-                    return SubAgentResult.failure(
-                        "子 Agent 达到 token/成本硬预算上限，停止执行。",
-                        "USAGE_BUDGET_EXHAUSTED",
-                        child_status="tool_budget_exhausted",
-                        usage=replace(
-                            usage, turns=turns, tool_calls=counters.tool_calls
-                        ),
-                        trace_id=trace_id,
-                        run_id=run_id,
-                        agent=agent.name,
-                    )
-                if not usage_warned and self._usage_soft_exceeded(usage):
-                    usage_warned = True
-                    await self._attention(agent, trace_id, span.span_id, "usage_soft_exceeded")
-
-                turns += 1
-                span.set_attribute("qiagent.step", turns)
-                await self.events.publish(
-                    Event(
-                        EventType.CHILD_PROGRESS,
-                        trace_id,
-                        {
-                            "agent": agent.name,
-                            "turn": turns,
-                            "messages": len(messages),
-                            "tools": len(specs),
-                        },
-                        span_id=span.span_id,
-                    )
-                )
-
-                try:
-                    async with self.tracer.span(
-                        "llm.complete",
-                        trace_id=trace_id,
-                        span_type="llm",
-                        agent=agent.name,
-                        **{"gen_ai.request.model": request.model or agent.model},
-                    ) as llm_span:
-                        response = await self.llm.complete(
-                            messages,
-                            tools=specs,
-                            model=request.model or agent.model,
+        async def before_llm(context):
+            if control is not None:
+                for message in control.drain():
+                    if message.kind in ("stop", "interrupt"):
+                        return HarnessStop(
+                            kind="control",
+                            status="stopped",
+                            error="运行已被停止。",
+                            attributes={
+                                "qiagent.circuit_breaker": "stopped"
+                            },
                         )
-                        llm_span.add_usage(response.usage)
-                        llm_span.set_attribute(
-                            "gen_ai.response.finish_reasons", [response.finish_reason]
-                        )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    decision = classify_exception(exc)
-                    return SubAgentResult.failure(
-                        f"LLM 调用失败（{decision.kind.value}）："
-                        f"{type(exc).__name__}: {str(exc)[:200]}",
-                        "LLM_ERROR",
-                        usage=replace(
-                            usage, turns=turns, tool_calls=counters.tool_calls
-                        ),
-                        trace_id=trace_id,
-                        run_id=run_id,
-                        agent=agent.name,
-                    )
-
-                usage = usage + response.usage
-                span.add_usage(response.usage)
-
-                if not response.tool_calls:
-                    return await self._finalize(
-                        agent=agent,
-                        request=request,
-                        content=response.content,
-                        usage=usage,
-                        turns=turns,
-                        counters=counters,
-                        mutations=counters.mutations,
-                        run_id=run_id,
-                        trace_id=trace_id,
-                        started=started,
-                        span=span,
-                    )
-
-                messages.append(
-                    ChatMessage(
-                        role="assistant",
-                        content=response.content,
-                        tool_calls=response.tool_calls,
-                    )
-                )
-
-                for call in response.tool_calls:
-                    counters.tool_calls += 1
-                    tool = tools.get(call.name)
-                    if tool is None:
-                        messages.append(
-                            self._tool_message(
-                                call,
-                                f"未知或未授权工具：{call.name}。"
-                                f"可用工具：{', '.join(sorted(tools)) or '无'}",
+                    if message.kind == "steer" and message.message.strip():
+                        pending_steer.append(
+                            ChatMessage(
+                                role="user",
+                                content=f"[supervisor] {message.message.strip()}",
                             )
                         )
-                        continue
-
-                    if budget.check(call.name) is BudgetSignal.HARD_EXCEEDED:
-                        span.set_attribute("qiagent.circuit_breaker", "tool_budget")
-                        return SubAgentResult.failure(
-                            f"工具预算 {self.config.tool_budget.hard} 次已耗尽。",
-                            "TOOL_BUDGET_EXHAUSTED",
-                            child_status="tool_budget_exhausted",
-                            usage=replace(
-                                usage,
-                                turns=turns,
-                                tool_calls=counters.tool_calls,
-                            ),
-                            trace_id=trace_id,
-                            run_id=run_id,
-                            agent=agent.name,
-                        )
-
-                    guard = self._authority_guard(tool)
-                    if guard is not None:
-                        messages.append(self._tool_message(call, guard))
-                        continue
-
-                    outcome = await self._execute_tool(
-                        call, tool, context, agent.name
-                    )
-                    messages.append(
-                        self._tool_message(call, outcome.content)
-                    )
-                    if outcome.is_error:
-                        counters.consecutive_failures += 1
-                        if counters.consecutive_failures >= 3:
-                            await self._attention(
-                                agent,
-                                trace_id,
-                                span.span_id,
-                                "consecutive_tool_failures",
-                            )
-                    else:
-                        counters.consecutive_failures = 0
-                        if tool.mutation:
-                            counters.mutations += 1
-
-                    if budget.record(call.name) is BudgetSignal.SOFT_EXCEEDED:
                         await self._attention(
                             agent,
                             trace_id,
-                            span.span_id,
-                            "tool_budget_soft_exceeded",
+                            context.span_id,
+                            "steer_received",
                         )
+            if self._usage_exhausted(context.usage):
+                return HarnessStop(
+                    kind="usage_budget",
+                    status="failed",
+                    error="子 Agent 达到 token/成本硬预算上限，停止执行。",
+                    attributes={"qiagent.circuit_breaker": "usage_budget"},
+                )
+            if not warned["usage"] and self._usage_soft_exceeded(context.usage):
+                warned["usage"] = True
+                await self._attention(
+                    agent, trace_id, context.span_id, "usage_soft_exceeded"
+                )
+            if pending_steer:
+                injected = tuple(pending_steer)
+                pending_steer.clear()
+                return BeforeLLMResult(messages=injected)
+            return None
 
-            span.set_attribute("qiagent.circuit_breaker", "max_turns")
-            return SubAgentResult.failure(
-                f"子 Agent 达到最大轮次 {agent.max_turns}，未得到最终结论。",
-                "MAX_TURNS_EXCEEDED",
-                usage=replace(
-                    usage, turns=turns, tool_calls=counters.tool_calls
-                ),
-                trace_id=trace_id,
+        available = ", ".join(sorted(executor.tools)) or "无"
+        harness = AgentHarness(
+            llm=self.llm,
+            tools=executor,
+            limits=HarnessLimits(
+                max_turns=agent.max_turns,
+                max_tool_calls=self.config.tool_budget.hard,
+                tool_timeout_sec=self.config.tool_timeout_sec,
+            ),
+            hooks=compose_hooks(
+                HarnessHooks(before_llm=before_llm), self.context_hooks
+            ),
+            tracer=self.tracer,
+            model=request.model or agent.model,
+            span_names=HarnessSpanNames(
+                run="child.run",
+                llm="llm.complete",
+                tool="tool.{name}",
+            ),
+            run_span_attributes={
+                "session_id": session_id,
+                "agent": agent.name,
+                "depth": request.depth,
+            },
+            tool_span_attributes={"agent": agent.name},
+            status_attributes={
+                "max_turns": {"qiagent.circuit_breaker": "max_turns"},
+                "tool_budget_exhausted": {
+                    "qiagent.circuit_breaker": "tool_budget"
+                },
+                "timeout": {"qiagent.circuit_breaker": "timeout"},
+            },
+            unknown_tool_message=lambda name: (
+                f"未知或未授权工具：{name}。可用工具：{available}"
+            ),
+        )
+        result = await harness.run(messages, trace_id=trace_id)
+
+        usage = result.usage
+        if result.status == "completed":
+            content = (
+                result.final_message.content if result.final_message else ""
+            )
+            return await self._finalize(
+                agent=agent,
+                request=request,
+                content=content,
+                usage=usage,
+                turns=result.turns,
+                tool_calls=result.tool_calls,
+                mutations=executor.mutations,
                 run_id=run_id,
-                agent=agent.name,
+                trace_id=trace_id,
+                started=started,
             )
 
-    async def _execute_tool(
-        self,
-        call: ToolCall,
-        tool: Tool,
-        context: ToolContext,
-        agent_name: str,
-    ) -> ToolResult:
-        async with self.tracer.span(
-            f"tool.{call.name}",
-            trace_id=context.trace_id,
-            span_type="tool",
-            tool_name=call.name,
-            tool_call_id=call.id,
-            agent=agent_name,
-        ) as tool_span:
-            try:
-                outcome = await asyncio.wait_for(
-                    tool.run(call.arguments, context),
-                    timeout=self.config.tool_timeout_sec,
-                )
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                tool_span.set_status(
-                    "TIMEOUT", f"tool {call.name} exceeded tool_timeout_sec"
-                )
-                return ToolResult(
-                    content=(
-                        f"工具 {call.name} 超时 "
-                        f"(>{self.config.tool_timeout_sec}s)。"
-                    ),
-                    is_error=True,
-                )
-            except Exception as exc:
-                tool_span.set_status(
-                    "ERROR", f"{type(exc).__name__}: {str(exc)[:200]}"
-                )
-                return ToolResult(
-                    content=(
-                        f"工具 {call.name} 执行失败："
-                        f"{type(exc).__name__}: {str(exc)[:200]}"
-                    ),
-                    is_error=True,
-                )
-
-            tool_span.set_attribute("tool.is_error", outcome.is_error)
-            if outcome.is_error:
-                # Tool failures are converted into results so the loop can
-                # continue; the span must still record ERROR for the evals.
-                tool_span.set_status("ERROR", outcome.content[:200])
-            return outcome
+        usage = replace(
+            usage, turns=result.turns, tool_calls=result.tool_calls
+        )
+        if result.stop_kind == "usage_budget":
+            code = "USAGE_BUDGET_EXHAUSTED"
+            child_status = "tool_budget_exhausted"
+        elif result.status == "max_turns":
+            code = "MAX_TURNS_EXCEEDED"
+            child_status = "failed"
+        elif result.status == "tool_budget_exhausted":
+            code = "TOOL_BUDGET_EXHAUSTED"
+            child_status = "tool_budget_exhausted"
+        elif result.status == "stopped":
+            if result.stop_kind == "usage_budget":
+                code = "USAGE_BUDGET_EXHAUSTED"
+                child_status = "tool_budget_exhausted"
+            else:
+                code = "RUN_STOPPED"
+                child_status = "cancelled"
+        elif result.status == "timeout":
+            code = "SUB_AGENT_TIMEOUT"
+            child_status = "timed_out"
+        else:
+            code = "LLM_ERROR"
+            child_status = "failed"
+        return SubAgentResult.failure(
+            result.error or f"子 Agent 运行结束：{result.status}",
+            code,
+            child_status=child_status,
+            usage=usage,
+            trace_id=trace_id,
+            run_id=run_id,
+            agent=agent.name,
+        )
 
     def _child_tools(self, agent: AgentDefinition) -> dict[str, Tool]:
         tools: dict[str, Tool] = {}
@@ -459,48 +426,11 @@ class ChildAgentRunner(ChildDispatcher):
             )
         return None
 
-    @staticmethod
-    def _tool_message(call: ToolCall, content: str) -> ChatMessage:
-        return ChatMessage(
-            role="tool",
-            content=content,
-            tool_call_id=call.id,
-            name=call.name,
-        )
-
-    async def _apply_control(
-        self,
-        control: RunControl,
-        agent: AgentDefinition,
-        trace_id: str,
-        span_id: str,
-        messages: list[ChatMessage],
-    ) -> bool:
-        for message in control.drain():
-            if message.kind in ("stop", "interrupt"):
-                return False
-            if message.kind == "steer" and message.message.strip():
-                messages.append(
-                    ChatMessage(
-                        role="user",
-                        content=f"[supervisor] {message.message.strip()}",
-                    )
-                )
-                await self.events.publish(
-                    Event(
-                        EventType.CHILD_ATTENTION,
-                        trace_id,
-                        {"agent": agent.name, "reason": "steer_received"},
-                        span_id=span_id,
-                    )
-                )
-        return True
-
     async def _attention(
         self,
         agent: AgentDefinition,
         trace_id: str,
-        span_id: str,
+        span_id: str | None,
         reason: str,
     ) -> None:
         await self.events.publish(
@@ -520,18 +450,17 @@ class ChildAgentRunner(ChildDispatcher):
         content: str,
         usage: Usage,
         turns: int,
-        counters: _Counters,
+        tool_calls: int,
         mutations: int,
         run_id: str,
         trace_id: str,
         started: float,
-        span,
     ) -> SubAgentResult:
         duration_ms = int((time.monotonic() - started) * 1000)
         usage = replace(
             usage,
             turns=turns,
-            tool_calls=counters.tool_calls,
+            tool_calls=tool_calls,
             duration_ms=duration_ms,
         )
         text = content.strip()
@@ -599,7 +528,6 @@ class ChildAgentRunner(ChildDispatcher):
                 + "…（完整输出见 artifacts）"
             )
 
-        span.set_attribute("qiagent.output.chars", len(text))
         return SubAgentResult.success(
             summary,
             artifacts=artifacts,

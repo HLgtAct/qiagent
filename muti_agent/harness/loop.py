@@ -13,7 +13,7 @@ import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from ..core.llm import LLMProvider, LLMResponse
@@ -42,19 +42,56 @@ HarnessStatus = Literal[
 @dataclass(frozen=True)
 class HarnessLimits:
     max_turns: int = 8
-    max_tool_calls: int = 20
+    max_tool_calls: int | None = 20
     tool_timeout_sec: float = 60.0
     run_timeout_sec: float | None = None
 
     def validate(self) -> None:
         if self.max_turns < 1:
             raise ValueError("max_turns must be >= 1")
-        if self.max_tool_calls < 0:
-            raise ValueError("max_tool_calls must be >= 0")
+        if self.max_tool_calls is not None and self.max_tool_calls < 0:
+            raise ValueError("max_tool_calls must be >= 0 or None")
         if self.tool_timeout_sec <= 0:
             raise ValueError("tool_timeout_sec must be > 0")
         if self.run_timeout_sec is not None and self.run_timeout_sec <= 0:
             raise ValueError("run_timeout_sec must be > 0 or None")
+
+
+@dataclass(frozen=True)
+class HarnessSpanNames:
+    """Span names so callers can keep their existing trace vocabulary."""
+
+    run: str = "harness.run"
+    llm: str = "harness.llm"
+    tool: str = "harness.tool"
+
+
+@dataclass(frozen=True)
+class BeforeLLM:
+    run_id: str
+    trace_id: str
+    turn: int
+    messages: tuple[ChatMessage, ...]
+    usage: Usage
+    span_id: str | None = None
+
+
+@dataclass(frozen=True)
+class HarnessStop:
+    """A pre-LLM decision to stop instead of calling the model."""
+
+    kind: str = "stopped"
+    status: HarnessStatus = "stopped"
+    error: str | None = None
+    attributes: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class BeforeLLMResult:
+    """Messages to inject and/or a stop decision for the next LLM call."""
+
+    messages: tuple[ChatMessage, ...] = ()
+    stop: HarnessStop | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +129,10 @@ PrepareNextTurn = Callable[
     [TurnSnapshot],
     TurnPatch | None | Awaitable[TurnPatch | None],
 ]
+BeforeLLMCheck = Callable[
+    [BeforeLLM],
+    BeforeLLMResult | HarnessStop | None | Awaitable[BeforeLLMResult | HarnessStop | None],
+]
 
 
 @dataclass(frozen=True)
@@ -103,6 +144,111 @@ class HarnessHooks:
     get_follow_up_messages: GetMessages | None = None
     should_stop_after_turn: ShouldStopAfterTurn | None = None
     prepare_next_turn: PrepareNextTurn | None = None
+    before_llm: BeforeLLMCheck | None = None
+
+
+def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
+    """Chain hooks in order.
+
+    * ``transform_messages`` pipes each output into the next hook.
+    * steering/follow-up messages are concatenated.
+    * any ``should_stop_after_turn`` true stops the run.
+    * ``prepare_next_turn`` applies patches sequentially; each later hook sees
+      the context produced by the earlier one.
+    * ``before_llm`` returns the first stop/injection decision.
+    """
+    ordered = tuple(hook for hook in hooks if hook is not None)
+    if not ordered:
+        return HarnessHooks()
+    if len(ordered) == 1:
+        return ordered[0]
+
+    def _has(name: str) -> bool:
+        return any(getattr(hook, name) is not None for hook in ordered)
+
+    async def transform_messages(messages):
+        current = tuple(messages)
+        for hook in ordered:
+            if hook.transform_messages is not None:
+                current = tuple(
+                    await _maybe_await(hook.transform_messages(current))
+                )
+        return current
+
+    async def get_steering_messages():
+        collected: list[ChatMessage] = []
+        for hook in ordered:
+            if hook.get_steering_messages is not None:
+                collected.extend(
+                    await _maybe_await(hook.get_steering_messages())
+                )
+        return collected
+
+    async def get_follow_up_messages():
+        collected: list[ChatMessage] = []
+        for hook in ordered:
+            if hook.get_follow_up_messages is not None:
+                collected.extend(
+                    await _maybe_await(hook.get_follow_up_messages())
+                )
+        return collected
+
+    async def should_stop_after_turn(snapshot):
+        for hook in ordered:
+            if hook.should_stop_after_turn is not None:
+                if await _maybe_await(hook.should_stop_after_turn(snapshot)):
+                    return True
+        return False
+
+    async def prepare_next_turn(snapshot):
+        current = snapshot
+        changed = False
+        for hook in ordered:
+            if hook.prepare_next_turn is None:
+                continue
+            patch = await _maybe_await(hook.prepare_next_turn(current))
+            if patch is not None and patch.messages is not None:
+                current = replace(
+                    current,
+                    context_messages=tuple(patch.messages),
+                )
+                changed = True
+        if not changed:
+            return None
+        return TurnPatch(messages=current.context_messages)
+
+    async def before_llm(context):
+        for hook in ordered:
+            if hook.before_llm is None:
+                continue
+            outcome = await _maybe_await(hook.before_llm(context))
+            if outcome is None:
+                continue
+            decision = (
+                outcome
+                if isinstance(outcome, BeforeLLMResult)
+                else BeforeLLMResult(stop=outcome)
+            )
+            if decision.messages or decision.stop is not None:
+                return decision
+        return None
+
+    return HarnessHooks(
+        transform_messages=transform_messages if _has("transform_messages") else None,
+        get_steering_messages=(
+            get_steering_messages if _has("get_steering_messages") else None
+        ),
+        get_follow_up_messages=(
+            get_follow_up_messages if _has("get_follow_up_messages") else None
+        ),
+        should_stop_after_turn=(
+            should_stop_after_turn if _has("should_stop_after_turn") else None
+        ),
+        prepare_next_turn=(
+            prepare_next_turn if _has("prepare_next_turn") else None
+        ),
+        before_llm=before_llm if _has("before_llm") else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -117,6 +263,7 @@ class HarnessResult:
     tool_errors: int
     usage: Usage
     error: str | None = None
+    stop_kind: str | None = None
 
 
 @dataclass
@@ -130,6 +277,8 @@ class _RunState:
     tool_errors: int = 0
     usage: Usage = field(default_factory=Usage)
     last_assistant: ChatMessage | None = None
+    run_span: Any | None = None
+    stop_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +301,14 @@ class AgentHarness:
         tracer: Tracer | None = None,
         tool_execution: Literal["sequential", "parallel"] = "sequential",
         metadata: Mapping[str, Any] | None = None,
+        model: str | None = None,
+        temperature: float = 0.0,
+        initial_usage: Usage | None = None,
+        span_names: HarnessSpanNames | None = None,
+        run_span_attributes: Mapping[str, Any] | None = None,
+        tool_span_attributes: Mapping[str, Any] | None = None,
+        status_attributes: Mapping[HarnessStatus, Mapping[str, Any]] | None = None,
+        unknown_tool_message: Callable[[str], str] | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -166,6 +323,17 @@ class AgentHarness:
         self.tracer = tracer
         self.tool_execution = tool_execution
         self.metadata = dict(metadata or {})
+        self.model = model
+        self.temperature = temperature
+        self.initial_usage = initial_usage or Usage()
+        self.span_names = span_names or HarnessSpanNames()
+        self.run_span_attributes = dict(run_span_attributes or {})
+        self.tool_span_attributes = dict(tool_span_attributes or {})
+        self.status_attributes = {
+            status: dict(values)
+            for status, values in (status_attributes or {}).items()
+        }
+        self.unknown_tool_message = unknown_tool_message
 
     async def run(
         self,
@@ -214,14 +382,20 @@ class AgentHarness:
             trace_id=trace_id or uuid.uuid4().hex,
             messages=list(initial),
             context_messages=list(initial),
+            usage=self.initial_usage,
         )
+        span_attributes = {
+            "session_id": self.session_id,
+            "run_id": state.run_id,
+            **self.run_span_attributes,
+        }
         async with self._span(
-            "harness.run",
+            self.span_names.run,
             trace_id=state.trace_id,
             span_type="agent",
-            session_id=self.session_id,
-            run_id=state.run_id,
+            **span_attributes,
         ) as span:
+            state.run_span = span
             await self._emit("agent_start", state)
             for message in initial:
                 await self._emit(
@@ -230,10 +404,17 @@ class AgentHarness:
                 await self._emit("message_end", state, message=message)
 
             result = await self._run_with_timeout(state)
+            span.add_usage(result.usage)
             span.set_attribute("harness.status", result.status)
             span.set_attribute("harness.turns", result.turns)
             span.set_attribute("harness.tool_calls", result.tool_calls)
             span.set_attribute("harness.tool_errors", result.tool_errors)
+            if result.stop_kind is not None:
+                span.set_attribute("harness.stop_kind", result.stop_kind)
+            for key, value in self.status_attributes.get(
+                result.status, {}
+            ).items():
+                span.set_attribute(key, value)
             if result.status in (
                 "failed",
                 "timeout",
@@ -280,13 +461,26 @@ class AgentHarness:
                         "max_turns",
                         f"达到最大轮次 {self.limits.max_turns}。",
                     )
-                state.turns += 1
-                await self._emit("turn_start", state)
 
                 if pending:
                     for message in pending:
                         await self._append_message(state, message)
                     pending = []
+
+                stop = await self._before_llm(state)
+                if stop is not None:
+                    state.stop_kind = stop.kind
+                    if state.run_span is not None:
+                        for key, value in stop.attributes.items():
+                            state.run_span.set_attribute(key, value)
+                    return await self._finish(
+                        state, stop.status, stop.error or stop.kind
+                    )
+
+                state.turns += 1
+                await self._emit("turn_start", state)
+                if state.run_span is not None:
+                    state.run_span.set_attribute("qiagent.step", state.turns)
 
                 visible = list(state.context_messages)
                 if self.hooks.transform_messages is not None:
@@ -298,14 +492,21 @@ class AgentHarness:
                     visible = list(transformed)
 
                 async with self._span(
-                    "harness.llm",
+                    self.span_names.llm,
                     trace_id=state.trace_id,
                     span_type="llm",
                     turn=state.turns,
                 ) as llm_span:
+                    if self.model is not None:
+                        llm_span.set_attribute(
+                            "gen_ai.request.model", self.model
+                        )
                     try:
                         response = await self.llm.complete(
-                            visible, tools=self._tool_specs()
+                            visible,
+                            tools=self._tool_specs(),
+                            model=self.model,
+                            temperature=self.temperature,
                         )
                     except asyncio.CancelledError:
                         raise
@@ -321,6 +522,10 @@ class AgentHarness:
                             f"{str(exc)[:300]}",
                         )
                     llm_span.add_usage(response.usage)
+                    llm_span.set_attribute(
+                        "gen_ai.response.finish_reasons",
+                        [response.finish_reason],
+                    )
 
                 state.usage = state.usage + response.usage
                 assistant = ChatMessage(
@@ -336,7 +541,8 @@ class AgentHarness:
                 terminate = False
                 if response.tool_calls:
                     if (
-                        state.tool_calls + len(response.tool_calls)
+                        self.limits.max_tool_calls is not None
+                        and state.tool_calls + len(response.tool_calls)
                         > self.limits.max_tool_calls
                     ):
                         state.tool_calls += len(response.tool_calls)
@@ -419,6 +625,26 @@ class AgentHarness:
 
             return await self._finish(state, "completed")
 
+    async def _before_llm(self, state: _RunState) -> HarnessStop | None:
+        if self.hooks.before_llm is None:
+            return None
+        context = BeforeLLM(
+            run_id=state.run_id,
+            trace_id=state.trace_id,
+            turn=state.turns + 1,
+            messages=tuple(state.context_messages),
+            usage=state.usage,
+            span_id=state.run_span.span_id if state.run_span else None,
+        )
+        outcome = await _maybe_await(self.hooks.before_llm(context))
+        if outcome is None:
+            return None
+        if isinstance(outcome, HarnessStop):
+            return outcome
+        for message in outcome.messages:
+            await self._append_message(state, message)
+        return outcome.stop
+
     async def _append_message(
         self, state: _RunState, message: ChatMessage
     ) -> None:
@@ -430,11 +656,12 @@ class AgentHarness:
     def _budget_messages(
         self, calls: Sequence[ToolCall]
     ) -> list[ChatMessage]:
+        limit = self.limits.max_tool_calls
         return [
             ChatMessage(
                 role="tool",
                 content=(
-                    f"工具调用预算 {self.limits.max_tool_calls} 次已耗尽，"
+                    f"工具调用预算 {limit} 次已耗尽，"
                     f"未执行工具 {call.name}。"
                 ),
                 tool_call_id=call.id,
@@ -447,43 +674,71 @@ class AgentHarness:
     async def _execute_tools(
         self, state: _RunState, calls: Sequence[ToolCall]
     ) -> tuple[list[_ToolOutcome], bool, int]:
+        turn_calls = tuple(calls)
         if self.tool_execution == "parallel":
             outcomes = await asyncio.gather(
-                *(self._execute_tool(state, call) for call in calls)
+                *(
+                    self._execute_tool(
+                        state, call, index, len(turn_calls), turn_calls
+                    )
+                    for index, call in enumerate(turn_calls)
+                )
             )
         else:
             outcomes = [
-                await self._execute_tool(state, call) for call in calls
+                await self._execute_tool(
+                    state, call, index, len(turn_calls), turn_calls
+                )
+                for index, call in enumerate(turn_calls)
             ]
         terminate = all(outcome.result.terminate for outcome in outcomes)
         errors = sum(1 for outcome in outcomes if outcome.result.is_error)
         return list(outcomes), terminate, errors
 
+    def _unknown_tool(self, name: str) -> HarnessToolResult:
+        message = (
+            self.unknown_tool_message(name)
+            if self.unknown_tool_message is not None
+            else f"未知工具：{name}。"
+        )
+        return HarnessToolResult(content=message, is_error=True)
+
     async def _execute_tool(
-        self, state: _RunState, call: ToolCall
+        self,
+        state: _RunState,
+        call: ToolCall,
+        index: int,
+        total: int,
+        turn_calls: tuple[ToolCall, ...],
     ) -> _ToolOutcome:
         await self._emit("tool_start", state, tool_call=call)
-        context = HarnessToolContext(
-            run_id=state.run_id,
-            trace_id=state.trace_id,
-            turn=state.turns,
-            tool_call_id=call.id,
-            session_id=self.session_id,
-            metadata=self.metadata,
+        span_name = self.span_names.tool.format(
+            name=call.name, tool_call_id=call.id
         )
         async with self._span(
-            "harness.tool",
+            span_name,
             trace_id=state.trace_id,
             span_type="tool",
             tool_name=call.name,
             tool_call_id=call.id,
+            **self.tool_span_attributes,
         ) as tool_span:
+            context = HarnessToolContext(
+                run_id=state.run_id,
+                trace_id=state.trace_id,
+                turn=state.turns,
+                tool_call_id=call.id,
+                session_id=self.session_id,
+                metadata=self.metadata,
+                span_id=tool_span.span_id,
+                call_index=index,
+                call_count=total,
+                turn_calls=turn_calls,
+            )
             result: HarnessToolResult
             tool_status = "OK"
             if self.tools is None:
-                result = HarnessToolResult(
-                    content=f"未知工具：{call.name}。", is_error=True
-                )
+                result = self._unknown_tool(call.name)
                 tool_status = "ERROR"
             else:
                 try:
@@ -500,9 +755,7 @@ class AgentHarness:
                 except asyncio.CancelledError:
                     raise
                 except KeyError:
-                    result = HarnessToolResult(
-                        content=f"未知工具：{call.name}。", is_error=True
-                    )
+                    result = self._unknown_tool(call.name)
                     tool_status = "ERROR"
                 except TimeoutError:
                     result = HarnessToolResult(
@@ -574,6 +827,7 @@ class AgentHarness:
             tool_errors=state.tool_errors,
             usage=state.usage,
             error=error,
+            stop_kind=state.stop_kind,
         )
 
     @asynccontextmanager

@@ -17,13 +17,17 @@ from muti_agent.core.storage import InMemoryArtifactStore
 from muti_agent.core.tools import FunctionTool, ToolContext, ToolRegistry
 from muti_agent.harness import (
     AgentHarness,
+    BeforeLLM,
+    BeforeLLMResult,
     FunctionToolExecutor,
     HarnessHooks,
     HarnessLimits,
+    HarnessStop,
     HarnessToolResult,
     ToolRegistryExecutor,
     TurnPatch,
     TurnSnapshot,
+    compose_hooks,
 )
 from muti_agent.runtime import NoopTracer
 
@@ -604,6 +608,203 @@ class HarnessLoopTest(unittest.IsolatedAsyncioTestCase):
             [message.content for message in tool_messages],
             ["echo:a", "echo:b"],
         )
+
+
+class _RecordingLLM:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    async def complete(
+        self, messages, *, tools=(), model=None, temperature=0.0
+    ):
+        self.calls.append(list(messages))
+        return self.responses.pop(0)
+
+
+class HookExtensionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_compose_hooks_chains_transform_and_prepare(self):
+        calls = []
+        seen_second_prepare = []
+
+        def transform_first(messages):
+            calls.append("transform-first")
+            return messages
+
+        async def transform_second(messages):
+            calls.append("transform-second")
+            return messages
+
+        def prepare_first(snapshot):
+            return TurnPatch(
+                messages=(
+                    ChatMessage(role="system", content="rules"),
+                    ChatMessage(role="user", content="p1"),
+                )
+            )
+
+        async def prepare_second(snapshot):
+            seen_second_prepare.append(
+                [message.content for message in snapshot.context_messages]
+            )
+            return TurnPatch(
+                messages=(
+                    *snapshot.context_messages,
+                    ChatMessage(role="user", content="p2"),
+                )
+            )
+
+        llm = _RecordingLLM(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=(_tool_call(),),
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        harness = AgentHarness(
+            llm=llm,
+            tools=_echo_executor(),
+            hooks=compose_hooks(
+                HarnessHooks(
+                    transform_messages=transform_first,
+                    prepare_next_turn=prepare_first,
+                ),
+                HarnessHooks(
+                    transform_messages=transform_second,
+                    prepare_next_turn=prepare_second,
+                ),
+            ),
+        )
+        result = await harness.run("start")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            calls,
+            [
+                "transform-first",
+                "transform-second",
+                "transform-first",
+                "transform-second",
+            ],
+        )
+        self.assertTrue(seen_second_prepare)
+        self.assertEqual(seen_second_prepare[0], ["rules", "p1"])
+        self.assertEqual(
+            [message.content for message in llm.calls[1]],
+            ["rules", "p1", "p2"],
+        )
+
+    async def test_before_llm_can_stop_without_calling_the_model(self):
+        class NeverCalled:
+            calls = 0
+
+            async def complete(
+                self, messages, *, tools=(), model=None, temperature=0.0
+            ):
+                NeverCalled.calls += 1
+                raise AssertionError("LLM must not be called")
+
+        def before_llm(context: BeforeLLM):
+            return HarnessStop(
+                kind="usage_budget",
+                status="failed",
+                error="budget exhausted",
+                attributes={"qiagent.circuit_breaker": "usage_budget"},
+            )
+
+        result = await AgentHarness(
+            llm=NeverCalled(),
+            hooks=HarnessHooks(before_llm=before_llm),
+        ).run("start")
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.stop_kind, "usage_budget")
+        self.assertEqual(NeverCalled.calls, 0)
+
+    async def test_before_llm_can_inject_messages(self):
+        injected = {"done": False}
+
+        def before_llm(context: BeforeLLM):
+            if injected["done"]:
+                return None
+            injected["done"] = True
+            return BeforeLLMResult(
+                messages=(
+                    ChatMessage(role="user", content="injected"),
+                )
+            )
+
+        llm = _RecordingLLM([LLMResponse(content="done")])
+        result = await AgentHarness(
+            llm=llm,
+            hooks=HarnessHooks(before_llm=before_llm),
+        ).run("start")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            [message.content for message in llm.calls[0]],
+            ["start", "injected"],
+        )
+
+    async def test_initial_usage_and_unlimited_tool_budget(self):
+        llm = _RecordingLLM(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=(_tool_call("c1"),),
+                    usage=Usage(input_tokens=1),
+                ),
+                LLMResponse(
+                    content="",
+                    tool_calls=(_tool_call("c2"),),
+                    usage=Usage(input_tokens=1),
+                ),
+                LLMResponse(
+                    content="done", usage=Usage(input_tokens=1)
+                ),
+            ]
+        )
+        result = await AgentHarness(
+            llm=llm,
+            tools=_echo_executor(),
+            limits=HarnessLimits(max_turns=5, max_tool_calls=None),
+            initial_usage=Usage(input_tokens=7),
+        ).run("start")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.tool_calls, 2)
+        self.assertEqual(result.usage.input_tokens, 10)
+
+    async def test_compose_hooks_stops_when_any_hook_stops(self):
+        snapshots = []
+
+        def keeps_going(snapshot: TurnSnapshot):
+            snapshots.append("first")
+            return False
+
+        async def stops(snapshot: TurnSnapshot):
+            snapshots.append("second")
+            return True
+
+        harness = AgentHarness(
+            llm=_RecordingLLM(
+                [
+                    LLMResponse(content="first"),
+                    LLMResponse(content="second"),
+                ]
+            ),
+            hooks=compose_hooks(
+                HarnessHooks(should_stop_after_turn=keeps_going),
+                HarnessHooks(should_stop_after_turn=stops),
+            ),
+        )
+        result = await harness.run("start")
+
+        self.assertEqual(result.status, "stopped")
+        self.assertEqual(result.turns, 1)
+        self.assertEqual(snapshots, ["first", "second"])
 
 
 if __name__ == "__main__":
