@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +31,7 @@ from muti_agent.session import (
     StaleEpochError,
     ThreadBusyError,
     ThreadSnapshot,
+    ThreadSnapshotter,
 )
 from muti_agent.session.locks import KeyLocks
 
@@ -700,6 +702,155 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [frame.seq for frame in result.frames], [8, 9, 10]
         )
+
+    async def test_follow_replays_then_tails_new_events(self):
+        events = DurableEventLog(hot_limit=10)
+        gateway = ReplayGateway(events, InMemorySnapshotStore())
+        await events.append("th-follow", "first", {"index": 1})
+
+        stream = gateway.follow("th-follow", 0, poll_interval=0.001)
+        try:
+            first = await anext(stream)
+            self.assertEqual(first.seq, 1)
+            self.assertEqual(first.type, "first")
+
+            await events.append("th-follow", "second", {"index": 2})
+            second = await anext(stream)
+            self.assertEqual(second.seq, 2)
+            self.assertEqual(second.type, "second")
+        finally:
+            await stream.aclose()
+
+    async def test_follow_streams_sse_with_event_ids(self):
+        events = DurableEventLog(hot_limit=10)
+        gateway = ReplayGateway(events, InMemorySnapshotStore())
+        await events.append("th-sse", "tick", {"index": 1})
+
+        stream = gateway.stream_sse("th-sse", 0, poll_interval=0.001)
+        try:
+            chunk = await anext(stream)
+            self.assertIn("id: 1\n", chunk)
+            self.assertIn("event: tick\n", chunk)
+        finally:
+            await stream.aclose()
+
+    async def test_follow_resyncs_from_archive_after_hot_truncation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            events = DurableEventLog(
+                hot_limit=3, archive=JsonlEventArchive(tmp)
+            )
+            gateway = ReplayGateway(events, InMemorySnapshotStore())
+            await events.append("th-follow-gap", "tick", {"index": 0})
+
+            stream = gateway.follow(
+                "th-follow-gap", 0, poll_interval=0.001
+            )
+            try:
+                first = await anext(stream)
+                self.assertEqual(first.seq, 1)
+
+                for index in range(1, 10):
+                    await events.append(
+                        "th-follow-gap", "tick", {"index": index}
+                    )
+                seqs = [first.seq]
+                for _ in range(9):
+                    seqs.append((await anext(stream)).seq)
+                self.assertEqual(seqs, list(range(1, 11)))
+            finally:
+                await stream.aclose()
+
+    async def test_resume_accepts_last_event_id_and_cursor(self):
+        events = DurableEventLog(hot_limit=10)
+        gateway = ReplayGateway(events, InMemorySnapshotStore())
+        for index in range(3):
+            await events.append("th-resume", "tick", {"index": index})
+
+        from_header = await gateway.resume("th-resume", "2")
+        self.assertEqual(from_header.mode, "incremental")
+        self.assertEqual(
+            [frame.seq for frame in from_header.frames], [3]
+        )
+
+        from_query = await gateway.resume("th-resume", "", 1)
+        self.assertEqual(
+            [frame.seq for frame in from_query.frames], [2, 3]
+        )
+
+
+class SnapshotMaintenanceTest(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_snapshot_is_captured_without_force(self):
+        events = DurableEventLog(hot_limit=10)
+        snapshots = InMemorySnapshotStore(keep_latest=None)
+        snapshotter = ThreadSnapshotter(
+            InMemoryRepository(), events, snapshots, every_n_events=50
+        )
+        await events.append("th-missing", "tick", {"index": 1})
+
+        snapshot = await snapshotter.maybe_capture("th-missing")
+
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.seq, 1)
+
+    async def test_pressure_captures_snapshot_older_than_hot_window(self):
+        events = DurableEventLog(hot_limit=3)
+        snapshots = InMemorySnapshotStore(keep_latest=None)
+        snapshotter = ThreadSnapshotter(
+            InMemoryRepository(), events, snapshots, every_n_events=100
+        )
+        for _ in range(2):
+            await events.append("th-pressure", "tick", {})
+        await snapshots.save(
+            ThreadSnapshot(
+                snapshot_id="snap-old",
+                thread_id="th-pressure",
+                seq=1,
+                state={},
+            )
+        )
+        for _ in range(3):
+            await events.append("th-pressure", "tick", {})
+
+        self.assertTrue(await events.has_gap("th-pressure", 1))
+        snapshot = await snapshotter.maybe_capture("th-pressure")
+
+        self.assertIsNotNone(snapshot)
+        self.assertEqual(snapshot.seq, 5)
+
+    async def test_snapshot_stores_keep_only_the_latest_entries(self):
+        memory = InMemorySnapshotStore(keep_latest=2)
+        for seq in range(1, 6):
+            await memory.save(
+                ThreadSnapshot(
+                    snapshot_id=f"mem-{seq}",
+                    thread_id="th-mem",
+                    seq=seq,
+                    state={},
+                )
+            )
+        self.assertIsNone(await memory.get("th-mem", 1))
+        self.assertIsNone(await memory.get("th-mem", 3))
+        self.assertIsNotNone(await memory.get("th-mem", 4))
+        self.assertEqual((await memory.latest("th-mem")).seq, 5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            files = JsonFileSnapshotStore(tmp, keep_latest=2)
+            for seq in range(1, 6):
+                await files.save(
+                    ThreadSnapshot(
+                        snapshot_id=f"file-{seq}",
+                        thread_id="th-file",
+                        seq=seq,
+                        state={},
+                    )
+                )
+            directory = (
+                Path(tmp) / "threads" / "th-file" / "snapshots"
+            )
+            self.assertEqual(
+                sorted(path.name for path in directory.glob("*.json")),
+                ["000000000004.json", "000000000005.json"],
+            )
 
 
 class FilePersistenceTest(unittest.IsolatedAsyncioTestCase):

@@ -9,10 +9,11 @@ was truncated or the client is too far behind.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from collections import deque
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -194,13 +195,18 @@ class SnapshotStore(Protocol):
 
 
 class InMemorySnapshotStore:
-    def __init__(self) -> None:
+    def __init__(self, *, keep_latest: int | None = 3) -> None:
+        if keep_latest is not None and keep_latest < 1:
+            raise ValueError("keep_latest must be >= 1 or None")
+        self.keep_latest = keep_latest
         self._items: dict[str, dict[int, ThreadSnapshot]] = {}
 
     async def save(self, snapshot: ThreadSnapshot) -> None:
-        self._items.setdefault(snapshot.thread_id, {})[
-            snapshot.seq
-        ] = snapshot
+        by_seq = self._items.setdefault(snapshot.thread_id, {})
+        by_seq[snapshot.seq] = snapshot
+        if self.keep_latest is not None and len(by_seq) > self.keep_latest:
+            for old_seq in sorted(by_seq)[: -self.keep_latest]:
+                del by_seq[old_seq]
 
     async def latest(self, thread_id: str) -> ThreadSnapshot | None:
         by_seq = self._items.get(thread_id) or {}
@@ -216,10 +222,17 @@ class InMemorySnapshotStore:
 
 class JsonFileSnapshotStore:
     def __init__(
-        self, root: str | Path, *, locks: KeyLocks | None = None
+        self,
+        root: str | Path,
+        *,
+        locks: KeyLocks | None = None,
+        keep_latest: int | None = 3,
     ) -> None:
+        if keep_latest is not None and keep_latest < 1:
+            raise ValueError("keep_latest must be >= 1 or None")
         self.root = Path(root)
         self.locks = locks or KeyLocks()
+        self.keep_latest = keep_latest
 
     def _path(self, thread_id: str, seq: int) -> Path:
         safe = "".join(
@@ -239,21 +252,34 @@ class JsonFileSnapshotStore:
                 encoding="utf-8",
             )
             os.replace(temp, path)
+            self._prune(path.parent)
+
+    def _prune(self, directory: Path) -> None:
+        if self.keep_latest is None:
+            return
+        files = sorted(directory.glob("*.json"), reverse=True)
+        for stale in files[self.keep_latest :]:
+            try:
+                stale.unlink()
+            except OSError:
+                continue
 
     async def latest(self, thread_id: str) -> ThreadSnapshot | None:
-        directory = self._path(thread_id, 0).parent
-        if not directory.is_dir():
-            return None
-        files = sorted(directory.glob("*.json"), reverse=True)
-        if not files:
-            return None
-        return self._load(files[0])
+        async with self.locks.get(f"snapshots:{thread_id}"):
+            directory = self._path(thread_id, 0).parent
+            if not directory.is_dir():
+                return None
+            files = sorted(directory.glob("*.json"), reverse=True)
+            if not files:
+                return None
+            return self._load(files[0])
 
     async def get(
         self, thread_id: str, seq: int
     ) -> ThreadSnapshot | None:
-        path = self._path(thread_id, seq)
-        return self._load(path) if path.exists() else None
+        async with self.locks.get(f"snapshots:{thread_id}"):
+            path = self._path(thread_id, seq)
+            return self._load(path) if path.exists() else None
 
     @staticmethod
     def _load(path: Path) -> ThreadSnapshot | None:
@@ -341,6 +367,74 @@ class ReplayGateway:
             latest,
             truncated=gap,
         )
+
+    async def resume(
+        self, thread_id: str, *cursors: Any
+    ) -> ReplayResult:
+        """Replay using ``Last-Event-ID`` / query cursor values directly."""
+
+        return await self.replay(thread_id, parse_cursor(*cursors))
+
+    async def follow(
+        self,
+        thread_id: str,
+        cursor: int = 0,
+        *,
+        poll_interval: float = 0.25,
+        stop: asyncio.Event | None = None,
+    ) -> AsyncIterator[EventFrame]:
+        """Replay from ``cursor``, then tail new frames until ``stop`` is set.
+
+        A slow consumer can fall out of the hot window.  When that happens the
+        gateway re-syncs from the snapshot/cold archive instead of silently
+        skipping the evicted range.  Frames are not deduplicated here; the
+        client ``ClientCursor`` owns that.
+        """
+
+        interval = max(0.001, float(poll_interval))
+        initial = await self.replay(thread_id, cursor)
+        last = max(0, int(cursor))
+        for frame in initial.frames:
+            if frame.seq <= last:
+                continue
+            last = frame.seq
+            yield frame
+
+        while stop is None or not stop.is_set():
+            frames = await self._read_after(thread_id, last)
+            if await self.events.has_gap(thread_id, last):
+                # The hot window moved while we were reading.  Replay is the
+                # authoritative path: snapshot first, then archive/hot tails.
+                resync = await self.replay(thread_id, last)
+                frames = [
+                    frame for frame in resync.frames if frame.seq > last
+                ]
+            if not frames:
+                await asyncio.sleep(interval)
+                continue
+            for frame in frames:
+                if frame.seq <= last:
+                    continue
+                last = frame.seq
+                yield frame
+
+    async def stream_sse(
+        self,
+        thread_id: str,
+        cursor: int = 0,
+        *,
+        poll_interval: float = 0.25,
+        stop: asyncio.Event | None = None,
+    ) -> AsyncIterator[str]:
+        """SSE-ready frames; each chunk carries ``id``, ``event`` and ``data``."""
+
+        async for frame in self.follow(
+            thread_id,
+            cursor,
+            poll_interval=poll_interval,
+            stop=stop,
+        ):
+            yield frame.to_sse()
 
     async def _read_after(
         self, thread_id: str, after_seq: int
@@ -486,9 +580,13 @@ class ThreadSnapshotter:
         if latest == 0:
             return None
         previous = await self.snapshots.latest(thread_id)
-        previous_seq = previous.seq if previous is not None else 0
-        if not force and latest - previous_seq < self.every_n_events:
-            return None
+        if not force and previous is not None:
+            previous_seq = previous.seq
+            if latest - previous_seq < self.every_n_events:
+                # No snapshot is the real fallback hole.  A snapshot that has
+                # fallen behind the hot window is also too old to replay from.
+                if not await self.events.has_gap(thread_id, previous_seq):
+                    return None
         return await self.capture(thread_id)
 
     async def capture(self, thread_id: str) -> ThreadSnapshot | None:

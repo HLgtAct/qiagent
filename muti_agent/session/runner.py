@@ -20,7 +20,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -63,6 +70,7 @@ from .lease import LeaseGrant, LeaseManager, default_owner
 from .models import (
     ACTIVE_TURN_STATUSES,
     TERMINAL_TURN_STATUSES,
+    EventFrame,
     SessionRecord,
     SideEffectLevel,
     ThreadRecord,
@@ -812,6 +820,57 @@ class DurableTurnRunner:
         self, thread_id: str, cursor: int = 0
     ) -> ReplayResult:
         return await self.gateway.replay(thread_id, cursor)
+
+    async def resume(
+        self, thread_id: str, *cursors: Any
+    ) -> ReplayResult:
+        return await self.gateway.resume(thread_id, *cursors)
+
+    async def follow(
+        self,
+        thread_id: str,
+        cursor: int = 0,
+        *,
+        poll_interval: float = 0.25,
+        stop: asyncio.Event | None = None,
+    ) -> AsyncIterator[EventFrame]:
+        async for frame in self.gateway.follow(
+            thread_id,
+            cursor,
+            poll_interval=poll_interval,
+            stop=stop,
+        ):
+            yield frame
+
+    async def stream_sse(
+        self,
+        thread_id: str,
+        cursor: int = 0,
+        *,
+        poll_interval: float = 0.25,
+        stop: asyncio.Event | None = None,
+    ) -> AsyncIterator[str]:
+        async for chunk in self.gateway.stream_sse(
+            thread_id,
+            cursor,
+            poll_interval=poll_interval,
+            stop=stop,
+        ):
+            yield chunk
+
+    async def maintain_snapshots(
+        self, thread_ids: Iterable[str], *, force: bool = False
+    ) -> list[ThreadSnapshot]:
+        """Capture due snapshots; call from a periodic sweeper, not per event."""
+
+        captured: list[ThreadSnapshot] = []
+        for thread_id in thread_ids:
+            snapshot = await self.snapshotter.maybe_capture(
+                thread_id, force=force
+            )
+            if snapshot is not None:
+                captured.append(snapshot)
+        return captured
 
     async def snapshot(
         self, thread_id: str
