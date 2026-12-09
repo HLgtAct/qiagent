@@ -133,6 +133,10 @@ BeforeLLMCheck = Callable[
     [BeforeLLM],
     BeforeLLMResult | HarnessStop | None | Awaitable[BeforeLLMResult | HarnessStop | None],
 ]
+AfterToolResult = Callable[
+    [ToolCall, HarnessToolResult],
+    HarnessToolResult | None | Awaitable[HarnessToolResult | None],
+]
 
 
 @dataclass(frozen=True)
@@ -145,6 +149,7 @@ class HarnessHooks:
     should_stop_after_turn: ShouldStopAfterTurn | None = None
     prepare_next_turn: PrepareNextTurn | None = None
     before_llm: BeforeLLMCheck | None = None
+    after_tool_result: AfterToolResult | None = None
 
 
 def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
@@ -233,6 +238,18 @@ def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
                 return decision
         return None
 
+    async def after_tool_result(call, result):
+        current = result
+        for hook in ordered:
+            if hook.after_tool_result is None:
+                continue
+            updated = await _maybe_await(
+                hook.after_tool_result(call, current)
+            )
+            if isinstance(updated, HarnessToolResult):
+                current = updated
+        return current
+
     return HarnessHooks(
         transform_messages=transform_messages if _has("transform_messages") else None,
         get_steering_messages=(
@@ -248,6 +265,9 @@ def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
             prepare_next_turn if _has("prepare_next_turn") else None
         ),
         before_llm=before_llm if _has("before_llm") else None,
+        after_tool_result=(
+            after_tool_result if _has("after_tool_result") else None
+        ),
     )
 
 
@@ -775,6 +795,21 @@ class AgentHarness:
                         is_error=True,
                     )
                     tool_status = "ERROR"
+
+            if self.hooks.after_tool_result is not None:
+                try:
+                    updated = await _maybe_await(
+                        self.hooks.after_tool_result(call, result)
+                    )
+                except Exception:
+                    # Result rewriting is an optimization; it must not break
+                    # the tool loop.
+                    logger.exception("after_tool_result hook failed")
+                else:
+                    if isinstance(updated, HarnessToolResult):
+                        result = updated
+            for key, value in result.attributes.items():
+                tool_span.set_attribute(key, value)
 
             tool_span.set_attribute("tool.is_error", result.is_error)
             if result.is_error and tool_status == "OK":

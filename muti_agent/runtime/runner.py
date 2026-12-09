@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import replace
 
 from ..agents.registry import AgentRegistry
+from ..blackboard.ports import Blackboard
 from ..core.config import RuntimeConfig
 from ..core.events import Event, EventBus, EventType
 from ..core.llm import LLMProvider
 from ..core.models import (
     AgentDefinition,
+    Artifact,
     ChatMessage,
     DispatchRequest,
     Principal,
@@ -44,9 +47,12 @@ from ..harness import (
     compose_hooks,
 )
 from ..harness.tools import HarnessToolContext
+from .blackboard_hooks import BlackboardHooks
 from .control import RunControl
 from .delegation import ChildDispatcher
 from .llm import RetryingLLM
+
+logger = logging.getLogger(__name__)
 
 
 class AgentConfigurationError(Exception):
@@ -75,6 +81,10 @@ class _ChildToolExecutor:
         self.depth = depth
         self.parent_messages = parent_messages
         self.tools = runner._child_tools(agent)
+        if runner.blackboard_hooks is not None:
+            self.tools.setdefault(
+                "search_blackboard", runner.blackboard_hooks.search_tool
+            )
         self.budget = ToolBudgetTracker(runner.config.tool_budget)
         self.mutations = 0
         self.consecutive_failures = 0
@@ -130,7 +140,7 @@ class _ChildToolExecutor:
         return HarnessToolResult(
             content=outcome.content,
             is_error=outcome.is_error,
-            exit_code=outcome.exit_code,
+            exit_code=getattr(outcome, "exit_code", None),
         )
 
 
@@ -147,6 +157,8 @@ class ChildAgentRunner(ChildDispatcher):
         store: ArtifactStore,
         state: SharedState,
         context_hooks: HarnessHooks | None = None,
+        blackboard: Blackboard | None = None,
+        blackboard_hooks: BlackboardHooks | None = None,
     ) -> None:
         self.llm = (
             llm
@@ -165,6 +177,9 @@ class ChildAgentRunner(ChildDispatcher):
         self.store = store
         self.state = state
         self.context_hooks = context_hooks
+        self.blackboard_hooks = blackboard_hooks or (
+            BlackboardHooks(blackboard) if blackboard is not None else None
+        )
 
     async def run(
         self,
@@ -318,7 +333,11 @@ class ChildAgentRunner(ChildDispatcher):
                 tool_timeout_sec=self.config.tool_timeout_sec,
             ),
             hooks=compose_hooks(
-                HarnessHooks(before_llm=before_llm), self.context_hooks
+                HarnessHooks(before_llm=before_llm),
+                self.blackboard_hooks.as_hooks()
+                if self.blackboard_hooks is not None
+                else None,
+                self.context_hooks,
             ),
             tracer=self.tracer,
             model=request.model or agent.model,
@@ -514,7 +533,32 @@ class ChildAgentRunner(ChildDispatcher):
             summary = str(parsed.get("summary") or "结构化输出已完成")
 
         artifacts = []
-        if len(text) > self.config.artifact_inline_threshold_chars:
+        folded = False
+        if (
+            self.blackboard_hooks is not None
+            and len(text)
+            >= self.blackboard_hooks.settings.child_output_threshold_chars
+        ):
+            try:
+                envelope = await self.blackboard_hooks.fold_child_output(
+                    agent=agent.name,
+                    output=text,
+                    summary=text[:SUMMARY_RECOMMENDED_CHARS],
+                )
+            except Exception:
+                logger.exception("blackboard fold failed for %s", agent.name)
+                envelope = None
+            if envelope is not None:
+                artifacts.append(
+                    Artifact(
+                        type="text_report",
+                        ref=envelope.ref_id,
+                        description=envelope.summary,
+                    )
+                )
+                summary = envelope.summary[:SUMMARY_RECOMMENDED_CHARS]
+                folded = True
+        if not folded and len(text) > self.config.artifact_inline_threshold_chars:
             artifacts.append(
                 await self.store.put(
                     text,

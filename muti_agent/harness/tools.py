@@ -36,6 +36,7 @@ class HarnessToolResult:
     terminate: bool = False
     details: Any = None
     exit_code: int | None = None
+    attributes: Mapping[str, Any] = field(default_factory=dict)
 
 
 ToolHandler = Callable[

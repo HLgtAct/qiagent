@@ -777,6 +777,72 @@ class HookExtensionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.tool_calls, 2)
         self.assertEqual(result.usage.input_tokens, 10)
 
+    async def test_after_tool_result_hooks_compose(self):
+        def annotate_a(call, result):
+            return HarnessToolResult(
+                content=result.content + "A",
+                is_error=result.is_error,
+                exit_code=result.exit_code,
+                attributes=dict(result.attributes),
+            )
+
+        async def annotate_b(call, result):
+            return HarnessToolResult(
+                content=result.content + "B",
+                is_error=result.is_error,
+                attributes={**result.attributes, "hook": "b"},
+            )
+
+        llm = _RecordingLLM(
+            [
+                LLMResponse(
+                    content="", tool_calls=(_tool_call(),)
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        harness = AgentHarness(
+            llm=llm,
+            tools=_echo_executor(),
+            hooks=compose_hooks(
+                HarnessHooks(after_tool_result=annotate_a),
+                HarnessHooks(after_tool_result=annotate_b),
+            ),
+        )
+        result = await harness.run("use echo")
+
+        tool_message = next(
+            message for message in result.messages if message.role == "tool"
+        )
+        self.assertEqual(tool_message.content, "echo:xAB")
+        self.assertEqual(result.status, "completed")
+
+    async def test_after_tool_result_failure_does_not_break_the_loop(self):
+        def boom(call, result):
+            raise RuntimeError("hook bug")
+
+        llm = _RecordingLLM(
+            [
+                LLMResponse(
+                    content="", tool_calls=(_tool_call(),)
+                ),
+                LLMResponse(content="done"),
+            ]
+        )
+        harness = AgentHarness(
+            llm=llm,
+            tools=_echo_executor(),
+            hooks=HarnessHooks(after_tool_result=boom),
+        )
+        with self.assertLogs("muti_agent.harness.loop", level="ERROR"):
+            result = await harness.run("use echo")
+
+        self.assertEqual(result.status, "completed")
+        tool_message = next(
+            message for message in result.messages if message.role == "tool"
+        )
+        self.assertEqual(tool_message.content, "echo:x")
+
     async def test_compose_hooks_stops_when_any_hook_stops(self):
         snapshots = []
 

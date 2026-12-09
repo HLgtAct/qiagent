@@ -1,5 +1,6 @@
 """Child-agent execution runtime: tracing, retries, delegation, runner, direct."""
 
+from .blackboard_hooks import BlackboardHookSettings, BlackboardHooks
 from .control import ControlMessage, RunControl
 from .deadline import Deadline
 from .delegation import ChildDispatcher, SubAgentTool
@@ -12,6 +13,8 @@ from .tracing import NoopTracer, ObservabilityTracer
 from .workspace_tools import build_workspace_tools
 
 __all__ = [
+    "BlackboardHookSettings",
+    "BlackboardHooks",
     "ChildAgentRunner",
     "ChildDispatcher",
     "ControlMessage",

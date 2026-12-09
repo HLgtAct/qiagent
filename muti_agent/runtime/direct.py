@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 from ..agents.preflight import resolve_launch_contract
 from ..agents.registry import AgentRegistry
+from ..blackboard.ports import Blackboard
 from ..core.config import RuntimeConfig
 from ..core.events import Event, EventBus, EventType
 from ..core.llm import LLMProvider
@@ -38,14 +41,18 @@ from ..harness import (
     HarnessLimits,
     HarnessSpanNames,
     HarnessToolResult,
+    compose_hooks,
 )
 from ..harness.tools import HarnessToolContext
+from .blackboard_hooks import BlackboardHooks, value_as_text
 from .deadline import Deadline
 from .delegation import SubAgentTool
 from .llm import RetryingLLM
 from .runner import ChildAgentRunner
 from .runs import RunHandle, RunRegistry, RunState
 from .tracing import NoopTracer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,6 +63,7 @@ class DirectResponse:
     usage: Usage = field(default_factory=Usage)
     turns: int = 0
     background_runs: tuple[str, ...] = ()
+    reference_audit: dict[str, Any] | None = None
 
 
 class _MainToolExecutor:
@@ -181,6 +189,40 @@ class _MainToolExecutor:
                 is_error=True,
             )
 
+        context_summary = (
+            DirectOrchestrator._text_argument(
+                call.arguments, "context_summary"
+            )
+            or ""
+        )
+        hydration_attributes: dict[str, Any] = {}
+        if self.orchestrator.blackboard_hooks is not None:
+            try:
+                hydrated, hydration_attributes = (
+                    await self.orchestrator.blackboard_hooks.hydrate_dispatch(
+                        {
+                            "task_objective": task or "",
+                            "expected_output": expected or "",
+                            "context_summary": context_summary,
+                        }
+                    )
+                )
+            except Exception as exc:
+                return HarnessToolResult(
+                    content=(
+                        f"黑板引用不可用：{type(exc).__name__}: "
+                        f"{str(exc)[:200]}"
+                    ),
+                    is_error=True,
+                )
+            task = value_as_text(hydrated.get("task_objective", task or ""))
+            expected = value_as_text(
+                hydrated.get("expected_output", expected or "")
+            )
+            context_summary = value_as_text(
+                hydrated.get("context_summary", context_summary)
+            )
+
         await self.orchestrator.events.publish(
             Event(
                 EventType.DISPATCH_PLANNED,
@@ -204,10 +246,7 @@ class _MainToolExecutor:
                 agent=agent.name,
                 task_objective=task or "",
                 expected_output=expected or "",
-                context_summary=DirectOrchestrator._text_argument(
-                    call.arguments, "context_summary"
-                )
-                or "",
+                context_summary=context_summary,
                 trace_id=self.trace_id,
                 parent_span_id=context.span_id,
                 depth=1,
@@ -241,7 +280,8 @@ class _MainToolExecutor:
                         "agent": agent.name,
                     },
                     ensure_ascii=False,
-                )
+                ),
+                attributes=hydration_attributes,
             )
 
         tool_context = self._tool_context(context)
@@ -256,16 +296,15 @@ class _MainToolExecutor:
             result = await tool.dispatch(
                 task_objective=task or "",
                 expected_output=expected or "",
-                context_summary=DirectOrchestrator._text_argument(
-                    call.arguments, "context_summary"
-                )
-                or "",
+                context_summary=context_summary,
                 context=tool_context,
                 deadline=child_deadline,
             )
         self.add_result(result)
         return HarnessToolResult(
-            content=result.to_json(), is_error=result.is_failure
+            content=result.to_json(),
+            is_error=result.is_failure,
+            attributes=hydration_attributes,
         )
 
     def _accept_dispatch(
@@ -311,7 +350,7 @@ class _MainToolExecutor:
         return HarnessToolResult(
             content=outcome.content,
             is_error=outcome.is_error,
-            exit_code=outcome.exit_code,
+            exit_code=getattr(outcome, "exit_code", None),
         )
 
     def _tool_context(self, context: HarnessToolContext) -> ToolContext:
@@ -346,6 +385,8 @@ class DirectOrchestrator:
         runs: RunRegistry | None = None,
         background: bool = False,
         context_hooks: HarnessHooks | None = None,
+        blackboard: Blackboard | None = None,
+        blackboard_hooks: BlackboardHooks | None = None,
     ) -> None:
         self.config = config or RuntimeConfig()
         self.config.validate()
@@ -359,6 +400,9 @@ class DirectOrchestrator:
         self.runs = runs
         self.background = bool(background and runs is not None)
         self.context_hooks = context_hooks
+        self.blackboard_hooks = blackboard_hooks or (
+            BlackboardHooks(blackboard) if blackboard is not None else None
+        )
         self._pending_handles: dict[str, RunHandle] = {}
         self.llm = (
             llm
@@ -378,6 +422,8 @@ class DirectOrchestrator:
             events=self.events,
             store=self.store,
             state=self.state,
+            blackboard=blackboard,
+            blackboard_hooks=self.blackboard_hooks,
         )
         # One semaphore for the whole orchestrator; creating it inside a
         # dispatch function would only cap a single turn.
@@ -448,6 +494,11 @@ class DirectOrchestrator:
                 failed=True,
             )
 
+        if self.blackboard_hooks is not None:
+            base_tools.setdefault(
+                "search_blackboard", self.blackboard_hooks.search_tool
+            )
+
         dispatch_names = {
             agent.dispatch_tool_name() for agent in authorized
         }
@@ -500,7 +551,12 @@ class DirectOrchestrator:
                 max_tool_calls=None,
                 tool_timeout_sec=self.config.tool_timeout_sec,
             ),
-            hooks=self.context_hooks,
+            hooks=compose_hooks(
+                self.context_hooks,
+                self.blackboard_hooks.as_hooks()
+                if self.blackboard_hooks is not None
+                else None,
+            ),
             tracer=self.tracer,
             span_names=HarnessSpanNames(
                 run="main_agent.loop",
@@ -541,6 +597,7 @@ class DirectOrchestrator:
                 )
             text = self._ensure_failures_visible(text, list(results))
             self._record_dispatch_state(list(results))
+            text, audit, failed = await self._audit_answer(text)
             return await self._finish(
                 text,
                 trace_id,
@@ -548,6 +605,8 @@ class DirectOrchestrator:
                 result.usage,
                 result.turns,
                 started,
+                failed=failed,
+                reference_audit=audit,
             )
 
         if result.status == "max_turns":
@@ -702,6 +761,28 @@ class DirectOrchestrator:
             )
         return None
 
+    async def _audit_answer(
+        self, text: str
+    ) -> tuple[str, dict[str, Any] | None, bool]:
+        hooks = self.blackboard_hooks
+        if hooks is None or not hooks.settings.audit_answers:
+            return text, None, False
+        try:
+            audit = await hooks.audit(text)
+        except Exception:
+            logger.exception("reference audit failed")
+            return text, None, False
+        report = audit.to_dict()
+        if audit.ok:
+            return text, report, False
+        handles = ", ".join(ref.handle for ref in audit.dangling)
+        note = f"【引用校验失败】以下黑板引用不存在：{handles}。"
+        return (
+            note + "\n\n" + text,
+            report,
+            hooks.settings.fail_on_dangling_refs,
+        )
+
     async def _finish(
         self,
         text: str,
@@ -712,6 +793,7 @@ class DirectOrchestrator:
         started: float,
         *,
         failed: bool = False,
+        reference_audit: dict[str, Any] | None = None,
     ) -> DirectResponse:
         total = usage
         for result in results:
@@ -734,6 +816,7 @@ class DirectOrchestrator:
                     ),
                     "turns": turns,
                     "duration_ms": total.duration_ms,
+                    "reference_audit": reference_audit,
                 },
             )
         )
@@ -744,6 +827,7 @@ class DirectOrchestrator:
             usage=total,
             turns=turns,
             background_runs=tuple(sorted(self._pending_handles)),
+            reference_audit=reference_audit,
         )
 
     def _ensure_failures_visible(
