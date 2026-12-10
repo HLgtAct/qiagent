@@ -79,6 +79,19 @@ def resolve_launch_contract(
             "unregistered tools: " + ", ".join(sorted(missing_tools)),
         )
 
+    if principal is not None and config.tool_access is not None:
+        denied_tools = [
+            name
+            for name in declared_tools
+            if not config.tool_access.allows(principal, name)
+        ]
+        if denied_tools:
+            return _fail(
+                "tool_not_granted",
+                "tools not granted to principal: "
+                + ", ".join(sorted(denied_tools)),
+            )
+
     if "subagent" in definition.tools:
         if not definition.allowed_agents or definition.max_subagent_depth <= 0:
             return _fail(

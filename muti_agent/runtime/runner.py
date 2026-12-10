@@ -28,8 +28,10 @@ from ..core.models import (
 from ..core.prompts import build_child_messages
 from ..core.state import SharedState
 from ..core.storage import ArtifactStore
+from ..core.tool_access import ToolAccessError, assemble_tools
 from ..core.tools import (
     BudgetSignal,
+    GuardedTool,
     Tool,
     ToolBudgetTracker,
     ToolContext,
@@ -121,7 +123,7 @@ class _ChildToolExecutor:
         self.depth = depth
         self.parent_messages = parent_messages
         self.deadline = deadline
-        self.tools = runner._child_tools(agent)
+        self.tools = runner._child_tools(agent, principal)
         self._inject_nested_dispatch()
         if runner.blackboard_hooks is not None:
             self.tools.setdefault(
@@ -212,6 +214,7 @@ class _ChildToolExecutor:
             content=outcome.content,
             is_error=outcome.is_error,
             exit_code=getattr(outcome, "exit_code", None),
+            attributes=getattr(outcome, "attributes", {}),
         )
 
 
@@ -502,18 +505,26 @@ class ChildAgentRunner(ChildDispatcher):
             agent=agent.name,
         )
 
-    def _child_tools(self, agent: AgentDefinition) -> dict[str, Tool]:
-        tools: dict[str, Tool] = {}
-        for name in agent.tools:
-            if name == "subagent":
-                continue
-            try:
-                tools[name] = self.tool_registry.get(name)
-            except KeyError as exc:
-                raise AgentConfigurationError(
-                    f"Agent {agent.name} 声明了未注册工具：{name}"
-                ) from exc
-        return tools
+    def _child_tools(
+        self, agent: AgentDefinition, principal: Principal
+    ) -> dict[str, Tool]:
+        try:
+            assembled = assemble_tools(
+                agent,
+                principal,
+                self.tool_registry,
+                self.config.tool_access,
+            )
+        except ToolAccessError as exc:
+            raise AgentConfigurationError(str(exc)) from exc
+        return {
+            name: GuardedTool(
+                tool,
+                validate=self.config.validate_tool_arguments,
+                max_output_chars=self.config.tool_output_max_chars,
+            )
+            for name, tool in assembled.items()
+        }
 
     def _authority_guard(self, tool: Tool) -> str | None:
         action = tool.authority_action

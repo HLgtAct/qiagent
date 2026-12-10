@@ -30,6 +30,7 @@ from ..core.state import SharedState
 from ..core.storage import ArtifactStore, InMemoryArtifactStore
 from ..core.tools import (
     FunctionTool,
+    GuardedTool,
     Tool,
     ToolContext,
     ToolRegistry,
@@ -351,6 +352,7 @@ class _MainToolExecutor:
             content=outcome.content,
             is_error=outcome.is_error,
             exit_code=getattr(outcome, "exit_code", None),
+            attributes=getattr(outcome, "attributes", {}),
         )
 
     def _tool_context(self, context: HarnessToolContext) -> ToolContext:
@@ -482,7 +484,7 @@ class DirectOrchestrator:
             )
 
         try:
-            base_tools = self._main_tool_map()
+            base_tools = self._main_tool_map(request.principal)
         except ValueError as exc:
             return await self._finish(
                 f"主 Agent 工具配置错误：{exc}",
@@ -738,13 +740,19 @@ class DirectOrchestrator:
             )
         )
 
-    def _main_tool_map(self) -> dict[str, Tool]:
+    def _main_tool_map(self, principal: Principal) -> dict[str, Tool]:
         tools: dict[str, Tool] = {}
+        policy = self.config.tool_access
         for name in self.main_tools:
-            try:
-                tools[name] = self.tool_registry.get(name)
-            except KeyError as exc:
-                raise ValueError(f"主 Agent 声明了未注册工具：{name}") from exc
+            if not self.tool_registry.contains(name):
+                raise ValueError(f"主 Agent 声明了未注册工具：{name}")
+            if policy is not None and not policy.allows(principal, name):
+                raise ValueError(f"主 Agent 无权使用工具：{name}")
+            tools[name] = GuardedTool(
+                self.tool_registry.get(name),
+                validate=self.config.validate_tool_arguments,
+                max_output_chars=self.config.tool_output_max_chars,
+            )
         return tools
 
     def _authority_guard(self, tool: Tool) -> str | None:

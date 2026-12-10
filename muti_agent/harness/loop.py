@@ -759,6 +759,7 @@ class AgentHarness:
             tool_status = "OK"
             if self.tools is None:
                 result = self._unknown_tool(call.name)
+                tool_span.set_attribute("tool.unknown", True)
                 tool_status = "ERROR"
             else:
                 try:
@@ -776,6 +777,7 @@ class AgentHarness:
                     raise
                 except KeyError:
                     result = self._unknown_tool(call.name)
+                    tool_span.set_attribute("tool.unknown", True)
                     tool_status = "ERROR"
                 except TimeoutError:
                     result = HarnessToolResult(

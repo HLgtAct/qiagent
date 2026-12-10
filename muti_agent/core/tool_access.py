@@ -1,0 +1,83 @@
+"""Default-deny tool assembly: declared tools ∩ deployment role policy.
+
+Agents declare the tools they need; a deployment-side policy caps what a
+principal may use. The policy lives outside the agent definition so editing an
+agent file cannot widen its own permissions.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from .models import AgentDefinition, Principal
+from .tools import Tool, ToolRegistry
+
+_SUBAGENT_TOOL = "subagent"
+
+
+class ToolAccessError(ValueError):
+    """Raised when an agent declares a tool that is unknown or not granted."""
+
+
+@dataclass(frozen=True)
+class ToolAccessPolicy:
+    """Principal roles -> tool groups or tool names.
+
+    An empty policy grants nothing. ``RuntimeConfig.tool_access = None`` means
+    the deployment adds no extra restriction beyond the agent's declaration.
+    """
+
+    roles: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    groups: Mapping[str, frozenset[str]] = field(default_factory=dict)
+
+    def allows(self, principal: Principal, tool_name: str) -> bool:
+        granted: set[str] = set()
+        for role in principal.roles:
+            for item in self.roles.get(role, ()):
+                granted.update(self.groups.get(item, (item,)))
+        return tool_name in granted
+
+    def validate(self) -> None:
+        for role, items in self.roles.items():
+            if not str(role).strip():
+                raise ValueError("tool_access role must be non-empty")
+            for item in items:
+                if not str(item).strip():
+                    raise ValueError(
+                        f"tool_access[{role!r}] contains an empty entry"
+                    )
+        for group, names in self.groups.items():
+            if not str(group).strip():
+                raise ValueError("tool_access group name must be non-empty")
+            for name in names:
+                if not str(name).strip():
+                    raise ValueError(
+                        f"tool_access group {group!r} contains an empty name"
+                    )
+
+
+def assemble_tools(
+    agent: AgentDefinition,
+    principal: Principal,
+    registry: ToolRegistry,
+    policy: ToolAccessPolicy | None = None,
+) -> dict[str, Tool]:
+    """Resolve the effective tool set, failing fast on bad declarations."""
+    declared = sorted(
+        {name for name in agent.tools if name != _SUBAGENT_TOOL}
+    )
+    unknown = [name for name in declared if not registry.contains(name)]
+    if unknown:
+        raise ToolAccessError(
+            f"Agent {agent.name} 声明了未注册工具：{', '.join(unknown)}"
+        )
+    if policy is not None:
+        denied = [
+            name for name in declared if not policy.allows(principal, name)
+        ]
+        if denied:
+            raise ToolAccessError(
+                f"Agent {agent.name} 声明了角色越权工具：{', '.join(denied)}"
+            )
+    return {name: registry.get(name) for name in declared}

@@ -43,14 +43,18 @@ from .storage import (
     JsonFileArtifactStore,
     preview_rows,
 )
+from .tool_access import ToolAccessError, ToolAccessPolicy, assemble_tools
 from .tools import (
     BudgetSignal,
     FunctionTool,
+    GuardedTool,
     Tool,
     ToolBudgetTracker,
     ToolContext,
     ToolRegistry,
     ToolResult,
+    cap_tool_result,
+    validate_arguments,
 )
 
 __all__ = [
@@ -67,6 +71,7 @@ __all__ = [
     "EventBus",
     "EventType",
     "FunctionTool",
+    "GuardedTool",
     "InMemoryArtifactStore",
     "JsonFileArtifactStore",
     "LLMProvider",
@@ -82,6 +87,8 @@ __all__ = [
     "StateEntry",
     "SubAgentResult",
     "Tool",
+    "ToolAccessError",
+    "ToolAccessPolicy",
     "ToolBudget",
     "ToolBudgetTracker",
     "ToolCall",
@@ -94,6 +101,9 @@ __all__ = [
     "UsageBudget",
     "build_child_messages",
     "build_synthesis_messages",
+    "cap_tool_result",
+    "assemble_tools",
     "new_id",
     "preview_rows",
+    "validate_arguments",
 ]

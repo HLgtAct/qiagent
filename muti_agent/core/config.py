@@ -8,8 +8,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .models import AuthorityDecision, ContextMode
+
+if TYPE_CHECKING:
+    from .tool_access import ToolAccessPolicy
 
 
 @dataclass(frozen=True)
@@ -98,6 +102,9 @@ class RuntimeConfig:
     limits: Limits = field(default_factory=Limits)
     authority: AuthorityPolicy = field(default_factory=AuthorityPolicy)
     tool_budget: ToolBudget = field(default_factory=ToolBudget)
+    tool_access: "ToolAccessPolicy | None" = None
+    tool_output_max_chars: int = 8000
+    validate_tool_arguments: bool = True
     usage_budget: UsageBudget | None = None
     tool_rag_top_k: int = 4
     direct_agent_limit: int = 10
@@ -126,6 +133,10 @@ class RuntimeConfig:
             raise ValueError("tool_rag_top_k must be >= 1")
         if self.tool_budget.hard < 1:
             raise ValueError("tool_budget.hard must be >= 1")
+        if self.tool_output_max_chars < 1:
+            raise ValueError("tool_output_max_chars must be >= 1")
+        if self.tool_access is not None:
+            self.tool_access.validate()
         if (
             self.tool_budget.soft is not None
             and self.tool_budget.soft > self.tool_budget.hard
