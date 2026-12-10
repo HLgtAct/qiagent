@@ -34,6 +34,7 @@ from ..core.tools import (
     ToolBudgetTracker,
     ToolContext,
     ToolRegistry,
+    ToolResult,
 )
 from ..core.ports import Tracer
 from ..harness import (
@@ -49,7 +50,8 @@ from ..harness import (
 from ..harness.tools import HarnessToolContext
 from .blackboard_hooks import BlackboardHooks
 from .control import RunControl
-from .delegation import ChildDispatcher
+from .deadline import Deadline
+from .delegation import ChildDispatcher, SubAgentTool
 from .llm import RetryingLLM
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,43 @@ logger = logging.getLogger(__name__)
 
 class AgentConfigurationError(Exception):
     pass
+
+
+class _NestedSubAgentTool:
+    """Expose an allowed grandchild as a tool and aggregate its usage."""
+
+    mutation = False
+    authority_action: str | None = None
+
+    def __init__(self, agent: AgentDefinition, executor: "_ChildToolExecutor") -> None:
+        self.agent = agent
+        self.executor = executor
+        self.spec = agent.dispatch_tool_spec()
+        self._tool = SubAgentTool(
+            agent,
+            executor.runner,
+            executor.runner.config,
+            executor.runner.events,
+            executor.runner.tracer,
+        )
+
+    async def run(self, arguments, context):
+        task = arguments.get("task_objective")
+        expected = arguments.get("expected_output")
+        summary = arguments.get("context_summary")
+        result = await self._tool.dispatch(
+            task_objective=str(task).strip() if task is not None else "",
+            expected_output=str(expected).strip() if expected is not None else "",
+            context_summary=str(summary).strip() if summary is not None else "",
+            context=context,
+            deadline=self.executor.deadline,
+        )
+        self.executor.nested_usage = self.executor.nested_usage + (
+            result.usage or Usage()
+        )
+        return ToolResult(
+            content=result.to_json(), is_error=result.is_failure
+        )
 
 
 class _ChildToolExecutor:
@@ -72,6 +111,7 @@ class _ChildToolExecutor:
         trace_id: str,
         depth: int,
         parent_messages: tuple[ChatMessage, ...],
+        deadline: Deadline | None = None,
     ) -> None:
         self.runner = runner
         self.agent = agent
@@ -80,7 +120,9 @@ class _ChildToolExecutor:
         self.trace_id = trace_id
         self.depth = depth
         self.parent_messages = parent_messages
+        self.deadline = deadline
         self.tools = runner._child_tools(agent)
+        self._inject_nested_dispatch()
         if runner.blackboard_hooks is not None:
             self.tools.setdefault(
                 "search_blackboard", runner.blackboard_hooks.search_tool
@@ -88,6 +130,35 @@ class _ChildToolExecutor:
         self.budget = ToolBudgetTracker(runner.config.tool_budget)
         self.mutations = 0
         self.consecutive_failures = 0
+        self.nested_usage = Usage()
+
+    def _inject_nested_dispatch(self) -> None:
+        if "subagent" not in self.agent.tools:
+            return
+        if (
+            self.agent.max_subagent_depth <= 0
+            or self.depth > self.agent.max_subagent_depth
+        ):
+            return
+        declared = self.agent.allowed_agents or ()
+        missing = [
+            name
+            for name in declared
+            if not self.runner.registry.contains(name)
+        ]
+        if missing:
+            raise AgentConfigurationError(
+                "allowed_agents 未注册：" + ", ".join(missing)
+            )
+        for child in self.runner.registry.resolve_allowed(
+            self.agent, self.principal
+        ):
+            name = child.dispatch_tool_name()
+            if name in self.tools:
+                raise AgentConfigurationError(
+                    f"工具名冲突：{name} 同时是注册工具与子 Agent 派发工具"
+                )
+            self.tools[name] = _NestedSubAgentTool(child, self)
 
     def specs(self):
         return tuple(tool.spec for tool in self.tools.values())
@@ -229,6 +300,7 @@ class ChildAgentRunner(ChildDispatcher):
                     trace_id=trace_id,
                     run_id=run_id,
                     control=control,
+                    timeout_sec=timeout,
                 ),
                 timeout=max(0.001, timeout),
             )
@@ -254,6 +326,7 @@ class ChildAgentRunner(ChildDispatcher):
         trace_id: str,
         run_id: str,
         control: RunControl | None = None,
+        timeout_sec: float | None = None,
     ) -> SubAgentResult:
         started = time.monotonic()
         try:
@@ -265,6 +338,11 @@ class ChildAgentRunner(ChildDispatcher):
                 trace_id=trace_id,
                 depth=request.depth,
                 parent_messages=request.parent_messages,
+                deadline=(
+                    Deadline.after(timeout_sec)
+                    if timeout_sec is not None
+                    else None
+                ),
             )
         except AgentConfigurationError as exc:
             return SubAgentResult.failure(
@@ -305,14 +383,15 @@ class ChildAgentRunner(ChildDispatcher):
                             context.span_id,
                             "steer_received",
                         )
-            if self._usage_exhausted(context.usage):
+            current_usage = context.usage + executor.nested_usage
+            if self._usage_exhausted(current_usage):
                 return HarnessStop(
                     kind="usage_budget",
                     status="failed",
                     error="子 Agent 达到 token/成本硬预算上限，停止执行。",
                     attributes={"qiagent.circuit_breaker": "usage_budget"},
                 )
-            if not warned["usage"] and self._usage_soft_exceeded(context.usage):
+            if not warned["usage"] and self._usage_soft_exceeded(current_usage):
                 warned["usage"] = True
                 await self._attention(
                     agent, trace_id, context.span_id, "usage_soft_exceeded"
@@ -378,13 +457,18 @@ class ChildAgentRunner(ChildDispatcher):
                 turns=result.turns,
                 tool_calls=result.tool_calls,
                 mutations=executor.mutations,
+                nested_usage=executor.nested_usage,
                 run_id=run_id,
                 trace_id=trace_id,
                 started=started,
             )
 
+        nested = executor.nested_usage
+        usage = usage + nested
         usage = replace(
-            usage, turns=result.turns, tool_calls=result.tool_calls
+            usage,
+            turns=result.turns + nested.turns,
+            tool_calls=result.tool_calls + nested.tool_calls,
         )
         if result.stop_kind == "usage_budget":
             code = "USAGE_BUDGET_EXHAUSTED"
@@ -474,12 +558,15 @@ class ChildAgentRunner(ChildDispatcher):
         run_id: str,
         trace_id: str,
         started: float,
+        nested_usage: Usage | None = None,
     ) -> SubAgentResult:
         duration_ms = int((time.monotonic() - started) * 1000)
+        nested = nested_usage or Usage()
+        usage = usage + nested
         usage = replace(
             usage,
-            turns=turns,
-            tool_calls=tool_calls,
+            turns=turns + nested.turns,
+            tool_calls=tool_calls + nested.tool_calls,
             duration_ms=duration_ms,
         )
         text = content.strip()
