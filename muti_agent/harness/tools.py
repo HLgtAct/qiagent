@@ -7,6 +7,7 @@ registries can be adapted to ``ToolExecutor`` later without changing the loop.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ class HarnessToolContext:
     call_index: int = 0
     call_count: int = 1
     turn_calls: tuple[ToolCall, ...] = ()
+    cancel_event: asyncio.Event | None = None
 
 
 @dataclass(frozen=True)

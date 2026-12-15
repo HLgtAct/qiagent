@@ -56,6 +56,11 @@ class ToolRegistryExecutor:
         tool_context = self.context_factory(context)
         if inspect.isawaitable(tool_context):
             tool_context = await tool_context
+        if (
+            context.cancel_event is not None
+            and getattr(tool_context, "cancel_event", None) is None
+        ):
+            tool_context.cancel_event = context.cancel_event
         outcome = await tool.run(call.arguments, tool_context)
         return HarnessToolResult(
             content=outcome.content,

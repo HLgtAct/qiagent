@@ -187,6 +187,7 @@ class _ChildToolExecutor:
             events=self.runner.events,
             tracer=self.runner.tracer,
             parent_messages=self.parent_messages,
+            cancel_event=context.cancel_event,
         )
         outcome = await tool.run(call.arguments, tool_context)
         signal = self.budget.record(call.name)
@@ -360,11 +361,13 @@ class ChildAgentRunner(ChildDispatcher):
         messages = build_child_messages(agent.system_prompt, request)
         warned = {"usage": False}
         pending_steer: list[ChatMessage] = []
+        cancel_event = asyncio.Event()
 
         async def before_llm(context):
             if control is not None:
                 for message in control.drain():
                     if message.kind in ("stop", "interrupt"):
+                        cancel_event.set()
                         return HarnessStop(
                             kind="control",
                             status="stopped",
@@ -388,6 +391,7 @@ class ChildAgentRunner(ChildDispatcher):
                         )
             current_usage = context.usage + executor.nested_usage
             if self._usage_exhausted(current_usage):
+                cancel_event.set()
                 return HarnessStop(
                     kind="usage_budget",
                     status="failed",
@@ -444,6 +448,7 @@ class ChildAgentRunner(ChildDispatcher):
             unknown_tool_message=lambda name: (
                 f"未知或未授权工具：{name}。可用工具：{available}"
             ),
+            cancel_event=cancel_event,
         )
         result = await harness.run(messages, trace_id=trace_id)
 

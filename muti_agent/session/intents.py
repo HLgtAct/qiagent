@@ -315,6 +315,7 @@ class JournaledToolExecutor:
         match_terminal_by_args: bool = False,
         emit: Callable[[str, Mapping[str, Any]], Awaitable[None] | None]
         | None = None,
+        is_cancelled: Callable[[], Awaitable[bool]] | None = None,
     ) -> None:
         self.base = base
         self.journal = journal
@@ -327,6 +328,7 @@ class JournaledToolExecutor:
         self.flags = flags or RunFlags()
         self.match_terminal_by_args = match_terminal_by_args
         self.emit = emit
+        self.is_cancelled = is_cancelled
         self._step_seq = 0
         self._step_lock = asyncio.Lock()
 
@@ -336,6 +338,16 @@ class JournaledToolExecutor:
     async def execute(
         self, call: ToolCall, context: HarnessToolContext
     ) -> HarnessToolResult:
+        if self.flags.cancel_requested or self.flags.lease_lost:
+            return self._cancelled_result(call)
+        if self.is_cancelled is not None:
+            try:
+                if await self.is_cancelled():
+                    return self._cancelled_result(call)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
         intent = await self.journal.get(self.turn_id, call.id)
         if intent is None:
             intent = await self.journal.find_resumable(
@@ -481,6 +493,14 @@ class JournaledToolExecutor:
                 "本次写入被 fencing token 拒绝。"
             ),
             is_error=True,
+        )
+
+    def _cancelled_result(self, call: ToolCall) -> HarnessToolResult:
+        reason = "运行租约已丢失" if self.flags.lease_lost else "运行已取消"
+        return HarnessToolResult(
+            content=f"{reason}，未执行工具 {call.name}。",
+            is_error=True,
+            terminate=True,
         )
 
     async def _best_effort(self, awaitable: Awaitable[Any]) -> None:

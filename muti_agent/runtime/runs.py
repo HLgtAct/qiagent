@@ -144,6 +144,7 @@ class RunHandle:
     control: RunControl
     done: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task | None = None
+    stop_cancelled: bool = False
 
     @property
     def run_id(self) -> str:
@@ -155,6 +156,7 @@ class RunHandle:
 
     def stop(self) -> None:
         self.control.request_stop("operator stop")
+        self.stop_cancelled = True
         if self.task is not None and not self.task.done():
             self.task.cancel()
 
@@ -170,6 +172,7 @@ class RunRegistry:
         *,
         on_complete: CompletionCallback | None = None,
         max_steer_requests: int = 20,
+        stop_poll_interval_sec: float = 0.25,
     ) -> None:
         self.runner = runner
         self.root = Path(root)
@@ -178,6 +181,7 @@ class RunRegistry:
         self._subscribers: list[CompletionCallback] = []
         self._on_complete = on_complete
         self._max_steer_requests = max_steer_requests
+        self._stop_poll_interval_sec = max(0.01, stop_poll_interval_sec)
 
     def subscribe(self, callback: CompletionCallback) -> Callable[[], None]:
         self._subscribers.append(callback)
@@ -342,6 +346,15 @@ class RunRegistry:
         state.updated_at = state.started_at
         self._write_status(state)
         self._append_event(state, "started")
+        current = asyncio.current_task()
+        watcher = (
+            asyncio.create_task(
+                self._watch_stop(handle, current),
+                name=f"stop-watch:{state.run_id}",
+            )
+            if current is not None
+            else None
+        )
         try:
             result = await self.runner.run(
                 state.request,
@@ -373,12 +386,29 @@ class RunRegistry:
                 agent=state.agent,
             )
         finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
             state.ended_at = time.time()
             state.updated_at = state.ended_at
             self._write_status(state)
             self._append_event(state, state.status)
             handle.done.set()
             await self._notify(state)
+
+    async def _watch_stop(
+        self, handle: RunHandle, task: asyncio.Task
+    ) -> None:
+        control = handle.control
+        while not task.done() and not handle.done.is_set():
+            await asyncio.sleep(self._stop_poll_interval_sec)
+            if handle.stop_cancelled or handle.state.status != "running":
+                return
+            if control.stop_file.exists() or control.interrupt_file.exists():
+                handle.stop_cancelled = True
+                if not task.done():
+                    task.cancel()
+                return
 
     async def _notify(self, state: RunState) -> None:
         callbacks = list(self._subscribers)

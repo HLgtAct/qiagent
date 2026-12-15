@@ -170,6 +170,29 @@ class RunRegistryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(registry.get(handle.run_id).status, "stopped")
             await registry.close()
 
+    async def test_stop_file_from_other_process_cancels_inflight_llm(self):
+        provider = _SlowProvider()
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = RunRegistry(
+                _runner(provider), tmp, stop_poll_interval_sec=0.02
+            )
+            handle = await registry.launch(
+                _request(), principal=_principal(), session_id="s-1"
+            )
+            await asyncio.wait_for(provider.entered.wait(), timeout=1.0)
+
+            started = asyncio.get_running_loop().time()
+            RunControl(Path(tmp) / handle.run_id).request_stop(
+                "operator stop from another process"
+            )
+            state = await registry.wait(handle.run_id, timeout=1.0)
+            elapsed = asyncio.get_running_loop().time() - started
+
+            self.assertEqual(state.status, "stopped")
+            self.assertEqual(state.result.error_code, "RUN_STOPPED")
+            self.assertLess(elapsed, 0.5)
+            await registry.close()
+
     async def test_steer_is_injected_before_next_turn(self):
         provider = _GateProvider()
         with tempfile.TemporaryDirectory() as tmp:

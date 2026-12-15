@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -35,6 +36,7 @@ class ToolContext:
     events: EventBus
     tracer: Tracer
     parent_messages: tuple[ChatMessage, ...] = ()
+    cancel_event: asyncio.Event | None = None
 
 
 class Tool(Protocol):

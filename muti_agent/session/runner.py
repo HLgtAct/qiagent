@@ -40,6 +40,7 @@ from ..harness.loop import (
     HarnessHooks,
     HarnessLimits,
     HarnessResult,
+    HarnessStop,
     TurnSnapshot,
     compose_hooks,
 )
@@ -219,6 +220,7 @@ class DurableTurnRunner:
         ) = None,
         compaction: CompactionPolicy | None = None,
         clock: Callable[[], float] = time.time,
+        cancel_poll_interval_sec: float = 0.25,
     ) -> None:
         self.repository = repository
         self.events = events
@@ -250,7 +252,9 @@ class DurableTurnRunner:
             every_n_events=snapshot_every_events,
         )
         self.clock = clock
+        self.cancel_poll_interval_sec = max(0.01, cancel_poll_interval_sec)
         self._tasks: dict[str, asyncio.Task] = {}
+        self._cancel_events: dict[str, asyncio.Event] = {}
 
     # ------------------------------------------------------------------ setup
     async def create_session(
@@ -357,7 +361,17 @@ class DurableTurnRunner:
             turn_id, self.owner, ttl_sec=self.lease_ttl_sec
         )
         flags = RunFlags()
-        heartbeat = self._start_heartbeat(grant, flags)
+        cancel_event = asyncio.Event()
+        current = asyncio.current_task()
+        self._cancel_events[turn_id] = cancel_event
+        checkpoint_used = False
+        base_turn_index = 0
+        base_tool_calls = 0
+        recorder: _EventRecorder | None = None
+        heartbeat = self._start_heartbeat(grant, flags, current)
+        watcher = self._start_cancel_watcher(
+            turn_id, current, flags, cancel_event
+        )
         try:
             turn = await self.repository.update_turn(
                 turn_id, self._mark_running, expected_epoch=grant.epoch
@@ -369,6 +383,7 @@ class DurableTurnRunner:
 
             if turn.cancel_requested:
                 flags.cancel_requested = True
+                cancel_event.set()
                 return await self._finalize(
                     turn=turn,
                     grant=grant,
@@ -534,6 +549,9 @@ class DurableTurnRunner:
                 flags=flags,
                 match_terminal_by_args=not checkpoint_used,
                 emit=self._intent_emitter(turn, flags),
+                is_cancelled=self._cancel_checker(
+                    turn_id, flags, cancel_event
+                ),
             )
             hooks = self._build_hooks(
                 turn=turn,
@@ -541,6 +559,7 @@ class DurableTurnRunner:
                 flags=flags,
                 recorder=recorder,
                 base_turn_index=base_turn_index,
+                cancel_event=cancel_event,
             )
             if self.compaction is not None:
                 # Compaction runs first so the checkpoint records the cursor
@@ -553,6 +572,7 @@ class DurableTurnRunner:
                 hooks=hooks,
                 event_sink=recorder,
                 initial_usage=initial_usage,
+                cancel_event=cancel_event,
             )
 
             result: HarnessResult | None
@@ -567,6 +587,7 @@ class DurableTurnRunner:
                     )
             except asyncio.CancelledError:
                 flags.cancel_requested = True
+                cancel_event.set()
                 result = None
 
             if flags.lease_lost:
@@ -596,12 +617,32 @@ class DurableTurnRunner:
             flags.lease_lost = True
             flags.lease_error = f"{type(exc).__name__}: {str(exc)[:200]}"
             return await self._stale_outcome(turn_id, flags)
+        except asyncio.CancelledError:
+            flags.cancel_requested = True
+            cancel_event.set()
+            return await self._finalize(
+                turn=turn,
+                grant=grant,
+                flags=flags,
+                status="cancelled",
+                result=None,
+                checkpoint_used=checkpoint_used,
+                base_turn_index=base_turn_index,
+                base_tool_calls=base_tool_calls,
+                recorder=recorder,
+                error="RUN_CANCELLED",
+            )
         except (LeaseHeldError, LeaseError):
             raise
         finally:
-            if heartbeat is not None:
-                heartbeat.cancel()
-                await asyncio.gather(heartbeat, return_exceptions=True)
+            background = [
+                task for task in (heartbeat, watcher) if task is not None
+            ]
+            for task in background:
+                task.cancel()
+            if background:
+                await asyncio.gather(*background, return_exceptions=True)
+            self._cancel_events.pop(turn_id, None)
             try:
                 await self.leases.release(grant)
             except Exception:
@@ -675,6 +716,9 @@ class DurableTurnRunner:
         if not holder.get("ok"):
             return False
         await self._event(turn, "turn.cancel_requested", {"hard": hard})
+        cancel_event = self._cancel_events.get(turn_id)
+        if cancel_event is not None:
+            cancel_event.set()
         if hard:
             task = self._tasks.get(turn_id)
             if task is not None and not task.done():
@@ -886,7 +930,30 @@ class DurableTurnRunner:
         flags: RunFlags,
         recorder: _EventRecorder,
         base_turn_index: int,
+        cancel_event: asyncio.Event,
     ) -> HarnessHooks:
+        async def before_llm(context):
+            if flags.lease_lost:
+                return HarnessStop(
+                    kind="lease_lost",
+                    status="stopped",
+                    error="运行租约已丢失。",
+                    attributes={"qiagent.circuit_breaker": "lease_lost"},
+                )
+            latest = await self.repository.load_turn(turn.turn_id)
+            if latest is not None and (
+                latest.cancel_requested or latest.status == "cancelled"
+            ):
+                flags.cancel_requested = True
+                cancel_event.set()
+                return HarnessStop(
+                    kind="cancel",
+                    status="stopped",
+                    error="运行已取消。",
+                    attributes={"qiagent.circuit_breaker": "cancelled"},
+                )
+            return None
+
         async def prepare_next_turn(
             snapshot: TurnSnapshot,
         ) -> None:
@@ -944,6 +1011,7 @@ class DurableTurnRunner:
                 return True
             if latest.cancel_requested:
                 flags.cancel_requested = True
+                cancel_event.set()
             if latest.pause_requested:
                 flags.pause_requested = True
                 flags.pause_reason = latest.pause_reason
@@ -977,6 +1045,7 @@ class DurableTurnRunner:
             ]
 
         return HarnessHooks(
+            before_llm=before_llm,
             prepare_next_turn=prepare_next_turn,
             should_stop_after_turn=should_stop_after_turn,
             get_steering_messages=get_steering_messages,
@@ -1074,7 +1143,16 @@ class DurableTurnRunner:
                     return True
         return blocked
 
-    async def _finalize(
+    async def _finalize(self, **kwargs) -> TurnOutcome:
+        inner = asyncio.create_task(self._finalize_impl(**kwargs))
+        while True:
+            try:
+                return await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                if inner.done():
+                    return inner.result()
+
+    async def _finalize_impl(
         self,
         *,
         turn: TurnRecord,
@@ -1265,8 +1343,67 @@ class DurableTurnRunner:
 
         return emit
 
+    def _cancel_checker(
+        self,
+        turn_id: str,
+        flags: RunFlags,
+        cancel_event: asyncio.Event,
+    ):
+        async def is_cancelled() -> bool:
+            if flags.cancel_requested or flags.lease_lost:
+                cancel_event.set()
+                return True
+            latest = await self.repository.load_turn(turn_id)
+            if latest is None:
+                return False
+            if latest.cancel_requested or latest.status == "cancelled":
+                flags.cancel_requested = True
+                cancel_event.set()
+                return True
+            return False
+
+        return is_cancelled
+
+    def _start_cancel_watcher(
+        self,
+        turn_id: str,
+        task: asyncio.Task | None,
+        flags: RunFlags,
+        cancel_event: asyncio.Event,
+    ) -> asyncio.Task | None:
+        if task is None:
+            return None
+
+        async def watch() -> None:
+            while not task.done():
+                await asyncio.sleep(self.cancel_poll_interval_sec)
+                if flags.cancel_requested or flags.lease_lost:
+                    return
+                try:
+                    latest = await self.repository.load_turn(turn_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "cancel watcher failed to read turn %s", turn_id
+                    )
+                    continue
+                if latest is None:
+                    return
+                if latest.cancel_requested or latest.status == "cancelled":
+                    flags.cancel_requested = True
+                    cancel_event.set()
+                    if not task.done():
+                        task.cancel()
+                    return
+
+        return asyncio.create_task(watch(), name=f"cancel-watch:{turn_id}")
+
     def _start_heartbeat(
-        self, grant: LeaseGrant, flags: RunFlags
+        self,
+        grant: LeaseGrant,
+        flags: RunFlags,
+        task: asyncio.Task | None = None,
     ) -> asyncio.Task | None:
         if not self.heartbeat_interval_sec:
             return None
@@ -1274,6 +1411,8 @@ class DurableTurnRunner:
         def on_lost(exc: BaseException) -> None:
             flags.lease_lost = True
             flags.lease_error = f"{type(exc).__name__}: {str(exc)[:200]}"
+            if task is not None and not task.done():
+                task.cancel()
 
         return self.leases.heartbeat(
             grant,

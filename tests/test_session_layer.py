@@ -129,6 +129,8 @@ def _runner(
     repository = repository or InMemoryRepository()
     events = events or DurableEventLog(hot_limit=hot_limit)
     snapshots = snapshots or InMemorySnapshotStore()
+    kwargs.setdefault("lease_ttl_sec", 30.0)
+    kwargs.setdefault("heartbeat_interval_sec", 0)
     runner = DurableTurnRunner(
         repository=repository,
         events=events,
@@ -136,8 +138,6 @@ def _runner(
         tools=tools,
         snapshots=snapshots,
         owner=owner,
-        lease_ttl_sec=30.0,
-        heartbeat_interval_sec=0,
         **kwargs,
     )
     return runner, repository, events
@@ -565,6 +565,179 @@ class ControlTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.calls), 1)
         stored = await repository.load_turn(turn.turn_id)
         self.assertEqual(stored.status, "cancelled")
+
+
+class CancelReclamationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_watcher_hard_cancels_turn_on_cross_process_cancel(self):
+        provider = _BlockingProvider()
+        runner, repository, _ = _runner(
+            provider, cancel_poll_interval_sec=0.02
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "long task")
+        task = asyncio.create_task(runner.run_turn(turn.turn_id))
+        await asyncio.wait_for(provider.entered.wait(), timeout=1.0)
+
+        started = asyncio.get_running_loop().time()
+        await repository.update_turn(
+            turn.turn_id,
+            lambda current: _set_cancel_requested(current),
+        )
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        self.assertEqual(outcome.status, "cancelled")
+        self.assertLess(elapsed, 0.5)
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.status, "cancelled")
+
+    async def test_cancel_before_tool_dispatch_skips_side_effect(self):
+        calls: list = []
+        executor = _echo_executor(calls)
+        provider = _CancelBeforeToolProvider()
+        runner, repository, _ = _runner(
+            provider, executor, cancel_poll_interval_sec=0.02
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "use echo")
+
+        async def request_cancel() -> None:
+            await repository.update_turn(
+                turn.turn_id,
+                lambda current: _set_cancel_requested(current),
+            )
+
+        provider.on_call = request_cancel
+        outcome = await runner.run_turn(turn.turn_id)
+
+        self.assertEqual(outcome.status, "cancelled")
+        self.assertEqual(calls, [])
+        self.assertEqual(len(provider.calls), 1)
+        self.assertEqual(await repository.list_intents(turn.turn_id), [])
+
+    async def test_cancelled_inflight_tool_marks_intent_uncertain(self):
+        observed: dict = {}
+        entered = asyncio.Event()
+        executor = FunctionToolExecutor()
+
+        async def slow(arguments, context):
+            observed["has_event"] = context.cancel_event is not None
+            entered.set()
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                observed["event_set"] = bool(
+                    context.cancel_event is not None
+                    and context.cancel_event.is_set()
+                )
+                raise
+            return "late"
+
+        executor.register(
+            name="slow",
+            description="slow",
+            parameters={"type": "object", "properties": {}},
+            handler=slow,
+        )
+        provider = ScriptedLLM(
+            responses=[
+                LLMResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(id="c1", name="slow", arguments={}),
+                    ),
+                ),
+            ]
+        )
+        runner, repository, _ = _runner(
+            provider, executor, cancel_poll_interval_sec=0.02
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "run slow tool")
+        task = asyncio.create_task(runner.run_turn(turn.turn_id))
+        await asyncio.wait_for(entered.wait(), timeout=1.0)
+
+        started = asyncio.get_running_loop().time()
+        self.assertTrue(await runner.cancel(turn.turn_id, hard=False))
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        self.assertEqual(outcome.status, "cancelled")
+        self.assertLess(elapsed, 0.5)
+        self.assertTrue(observed.get("has_event"))
+        self.assertTrue(observed.get("event_set"))
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "uncertain")
+
+    async def test_lease_loss_cancels_local_turn_task(self):
+        provider = _BlockingProvider()
+        runner, repository, _ = _runner(
+            provider,
+            lease_ttl_sec=0.05,
+            heartbeat_interval_sec=0.02,
+            cancel_poll_interval_sec=10.0,
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "long task")
+        task = asyncio.create_task(runner.run_turn(turn.turn_id))
+        await asyncio.wait_for(provider.entered.wait(), timeout=1.0)
+
+        started = asyncio.get_running_loop().time()
+
+        def steal(current):
+            current.epoch += 1
+            current.lease_owner = "worker-2"
+            current.lease_expire_at = current.updated_at + 3600
+            return current
+
+        await repository.update_turn(turn.turn_id, steal)
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+        elapsed = asyncio.get_running_loop().time() - started
+
+        self.assertTrue(outcome.lease_lost)
+        self.assertLess(elapsed, 0.5)
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.lease_owner, "worker-2")
+
+
+def _set_cancel_requested(turn):
+    turn.cancel_requested = True
+    return turn
+
+
+class _BlockingProvider:
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.calls = 0
+
+    async def complete(
+        self, messages, *, tools=(), model=None, temperature=0.0
+    ):
+        self.calls += 1
+        self.entered.set()
+        await asyncio.sleep(10)
+        return LLMResponse(content="late")
+
+
+class _CancelBeforeToolProvider:
+    def __init__(self) -> None:
+        self.calls: list[list] = []
+        self.on_call = None
+
+    async def complete(
+        self, messages, *, tools=(), model=None, temperature=0.0
+    ):
+        self.calls.append(list(messages))
+        if self.on_call is not None:
+            await self.on_call()
+        return LLMResponse(
+            content="",
+            tool_calls=(ToolCall(id="c1", name="echo", arguments={"q": "x"}),),
+        )
 
 
 class LeaseTest(unittest.IsolatedAsyncioTestCase):

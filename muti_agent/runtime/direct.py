@@ -367,6 +367,7 @@ class _MainToolExecutor:
             events=self.orchestrator.events,
             tracer=self.orchestrator.tracer,
             parent_messages=self.parent_messages,
+            cancel_event=context.cancel_event,
         )
 
 

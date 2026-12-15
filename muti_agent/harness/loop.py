@@ -329,6 +329,7 @@ class AgentHarness:
         tool_span_attributes: Mapping[str, Any] | None = None,
         status_attributes: Mapping[HarnessStatus, Mapping[str, Any]] | None = None,
         unknown_tool_message: Callable[[str], str] | None = None,
+        cancel_event: asyncio.Event | None = None,
     ) -> None:
         self.llm = llm
         self.tools = tools
@@ -354,6 +355,7 @@ class AgentHarness:
             for status, values in (status_attributes or {}).items()
         }
         self.unknown_tool_message = unknown_tool_message
+        self.cancel_event = cancel_event
 
     async def run(
         self,
@@ -462,6 +464,20 @@ class AgentHarness:
                 f"运行超过 {self.limits.run_timeout_sec}s 时限。",
             )
         except asyncio.CancelledError:
+            state.stop_kind = "cancel"
+            if state.run_span is not None:
+                state.run_span.set_attribute("harness.status", "cancelled")
+                state.run_span.set_attribute("harness.stop_kind", "cancel")
+            try:
+                await self._emit(
+                    "agent_end",
+                    state,
+                    message=state.last_assistant,
+                    error="运行已取消。",
+                    payload={"status": "cancelled"},
+                )
+            except asyncio.CancelledError:
+                pass
             raise
         except Exception as exc:
             return await self._finish(
@@ -486,6 +502,12 @@ class AgentHarness:
                     for message in pending:
                         await self._append_message(state, message)
                     pending = []
+
+                if self._cancelled():
+                    state.stop_kind = "cancel"
+                    return await self._finish(
+                        state, "stopped", "运行已取消。"
+                    )
 
                 stop = await self._before_llm(state)
                 if stop is not None:
@@ -560,6 +582,11 @@ class AgentHarness:
                 has_more_tool_calls = False
                 terminate = False
                 if response.tool_calls:
+                    if self._cancelled():
+                        state.stop_kind = "cancel"
+                        return await self._finish(
+                            state, "stopped", "运行已取消，未执行工具。"
+                        )
                     if (
                         self.limits.max_tool_calls is not None
                         and state.tool_calls + len(response.tool_calls)
@@ -754,6 +781,7 @@ class AgentHarness:
                 call_index=index,
                 call_count=total,
                 turn_calls=turn_calls,
+                cancel_event=self.cancel_event,
             )
             result: HarnessToolResult
             tool_status = "OK"
@@ -842,6 +870,9 @@ class AgentHarness:
         if self.tools is None:
             return []
         return list(self.tools.specs())
+
+    def _cancelled(self) -> bool:
+        return self.cancel_event is not None and self.cancel_event.is_set()
 
     async def _finish(
         self, state: _RunState, status: HarnessStatus, error: str | None = None
