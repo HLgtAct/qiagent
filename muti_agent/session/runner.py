@@ -413,14 +413,16 @@ class DurableTurnRunner:
             if flags.lease_lost:
                 return await self._stale_outcome(turn_id, flags)
             if blocked:
+                checkpoint = await self.repository.load_checkpoint(turn_id)
                 return await self._finalize(
                     turn=turn,
                     grant=grant,
                     flags=flags,
                     status="waiting_human",
                     result=None,
-                    checkpoint_used=False,
-                    base_turn_index=0,
+                    checkpoint_used=checkpoint is not None,
+                    base_turn_index=checkpoint.turn_index if checkpoint else 0,
+                    base_tool_calls=checkpoint.tool_calls if checkpoint else 0,
                     recorder=None,
                 )
 
@@ -445,19 +447,28 @@ class DurableTurnRunner:
                 and messages
                 and messages[-1].role == "assistant"
             ):
-                if not messages[-1].tool_calls and not turn.resume_inputs:
-                    return await self._finalize(
-                        turn=turn,
-                        grant=grant,
-                        flags=flags,
-                        status="completed",
-                        result=None,
-                        checkpoint_used=True,
-                        base_turn_index=base_turn_index,
-                        recorder=None,
-                        final_message=messages[-1],
+                if not messages[-1].tool_calls:
+                    pending_writes = any(
+                        intent.side_effect_level == "side_effect_write"
+                        for intent in await self.journal.pending(turn_id)
                     )
-                if messages[-1].tool_calls:
+                    if not turn.resume_inputs and not pending_writes:
+                        return await self._finalize(
+                            turn=turn,
+                            grant=grant,
+                            flags=flags,
+                            status="completed",
+                            result=None,
+                            checkpoint_used=True,
+                            base_turn_index=base_turn_index,
+                            base_tool_calls=base_tool_calls,
+                            recorder=None,
+                            final_message=messages[-1],
+                        )
+                    if pending_writes:
+                        # 未生效的写操作不能由历史最终回答证明完成。
+                        messages.pop()
+                else:
                     messages.pop()
 
             if base_turn_index >= turn.max_turns:
@@ -770,7 +781,7 @@ class DurableTurnRunner:
             note=note,
         )
         await self._patch_checkpoint_tool_result(
-            turn_id, tool_call_id, content
+            turn_id, tool_call_id, content, epoch=turn.epoch
         )
 
         def mark_resolved(turn: TurnRecord) -> TurnRecord:
@@ -779,7 +790,9 @@ class DurableTurnRunner:
             ]
             return turn
 
-        updated = await self.repository.update_turn(turn_id, mark_resolved)
+        updated = await self.repository.update_turn(
+            turn_id, mark_resolved, expected_epoch=turn.epoch
+        )
         await self._event(
             updated,
             "turn.intent_resolved",
@@ -1074,10 +1087,24 @@ class DurableTurnRunner:
         return messages
 
     async def _reconcile_pending(
-        self, turn: TurnRecord, epoch: int, flags: RunFlags
+        self,
+        turn: TurnRecord,
+        epoch: int,
+        flags: RunFlags,
+        *,
+        completing: bool = False,
     ) -> bool:
         blocked = False
-        for intent in await self.journal.pending(turn.turn_id):
+        for intent in await self.journal.list(turn.turn_id):
+            if flags.cancel_requested or flags.lease_lost:
+                return blocked
+            if intent.status not in ("planned", "dispatched", "uncertain") and not (
+                intent.status == "failed"
+                and intent.side_effect_level == "side_effect_write"
+            ):
+                continue
+            if completing and intent.side_effect_level != "side_effect_write":
+                continue
             decision = await self.journal.decide(intent, self.reconciler)
             if decision.action == "replay":
                 try:
@@ -1093,6 +1120,7 @@ class DurableTurnRunner:
                         turn.turn_id,
                         intent.tool_call_id,
                         decision.content or (intent.result_content or ""),
+                        epoch=epoch,
                     )
                 except StaleEpochError as exc:
                     flags.lease_lost = True
@@ -1141,6 +1169,11 @@ class DurableTurnRunner:
                         f"{type(exc).__name__}: {str(exc)[:200]}"
                     )
                     return True
+            if completing and decision.action == "execute":
+                # 可安全重试不等于已有执行成功的证据。
+                if intent.tool_call_id not in flags.awaiting_human:
+                    flags.awaiting_human.append(intent.tool_call_id)
+                blocked = True
         return blocked
 
     async def _finalize(self, **kwargs) -> TurnOutcome:
@@ -1201,6 +1234,23 @@ class DurableTurnRunner:
                 )
                 return await self._stale_outcome(turn.turn_id, flags)
 
+        latest = await self.repository.load_turn(turn.turn_id)
+        if flags.cancel_requested or (
+            latest is not None
+            and (latest.cancel_requested or latest.status == "cancelled")
+        ):
+            flags.cancel_requested = True
+            status, error = "cancelled", "RUN_CANCELLED"
+        elif status == "completed":
+            # 两条完成路径都必须验证持久化写意图。
+            blocked = await self._reconcile_pending(
+                turn, grant.epoch, flags, completing=True
+            )
+            if flags.lease_lost:
+                return await self._stale_outcome(turn.turn_id, flags)
+            if blocked:
+                status, error = "waiting_human", None
+
         summary = None
         if final_message is not None:
             summary = final_message.content[:500]
@@ -1211,6 +1261,14 @@ class DurableTurnRunner:
             error = result.error or result.status
 
         def apply(current: TurnRecord) -> TurnRecord:
+            nonlocal status, error
+            # Cancellation can arrive while the shielded finalizer reconciles.
+            if (
+                flags.cancel_requested
+                or current.cancel_requested
+                or current.status == "cancelled"
+            ):
+                status, error = "cancelled", "RUN_CANCELLED"
             current.status = status
             current.error = error
             current.result_summary = summary
@@ -1271,9 +1329,11 @@ class DurableTurnRunner:
     def _classify(
         self, flags: RunFlags, result: HarnessResult | None
     ) -> tuple[TurnStatus, str | None]:
+        if flags.cancel_requested:
+            return "cancelled", "RUN_CANCELLED"
         if flags.awaiting_human:
             return "waiting_human", None
-        if flags.cancel_requested or result is None:
+        if result is None:
             return "cancelled", "RUN_CANCELLED"
         if flags.pause_requested:
             return "waiting_input", None
@@ -1297,7 +1357,7 @@ class DurableTurnRunner:
         )
 
     async def _patch_checkpoint_tool_result(
-        self, turn_id: str, tool_call_id: str, content: str
+        self, turn_id: str, tool_call_id: str, content: str, *, epoch: int
     ) -> None:
         checkpoint = await self.repository.load_checkpoint(turn_id)
         if checkpoint is None:
@@ -1312,10 +1372,8 @@ class DurableTurnRunner:
                 message["is_error"] = False
                 changed = True
         if changed:
-            try:
-                await self.repository.save_checkpoint(checkpoint)
-            except StaleEpochError:
-                pass
+            checkpoint.epoch = epoch
+            await self.repository.save_checkpoint(checkpoint)
 
     def _intent_emitter(
         self, turn: TurnRecord, flags: RunFlags

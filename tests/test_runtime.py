@@ -259,6 +259,40 @@ class RunnerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.error_code, "STRUCTURED_OUTPUT_FAILED")
         self.assertEqual(result.child_status, "structured_output_failed")
 
+    async def test_structured_output_valid_json_must_satisfy_schema(self):
+        schema = {
+            "type": "object", "properties": {
+                "summary": {"type": "string"},
+                "items": {"type": "array", "items": {"type": "integer"}},
+            }, "required": ["summary", "items"], "additionalProperties": False,
+        }
+        for content in ('{}', '{"summary": 1, "items": []}',
+                        '{"summary": "ok", "items": [true]}',
+                        '{"summary": "ok", "items": [], "extra": 1}'):
+            with self.subTest(content=content):
+                runner, agent = _runner(ScriptedLLM(responses=[LLMResponse(content=content)]))
+                result = await runner.run(_request(agent.name, output_schema=schema),
+                                          principal=_principal(), session_id="s-1")
+                self.assertEqual(result.error_code, "STRUCTURED_OUTPUT_FAILED")
+        runner, agent = _runner(ScriptedLLM(responses=[LLMResponse(content='{"summary": "ok", "items": [1]}')]))
+        result = await runner.run(_request(agent.name, output_schema=schema), principal=_principal(), session_id="s-1")
+        self.assertTrue(result.is_complete)
+        self.assertEqual(result.structured_output["items"], [1])
+
+    async def test_unsupported_output_schema_is_not_silently_accepted(self):
+        runner, agent = _runner(ScriptedLLM(responses=[LLMResponse(content='{"count": 1}')]))
+        result = await runner.run(_request(agent.name, output_schema={"type": "object", "const": {"count": 2}}),
+                                  principal=_principal(), session_id="s-1")
+        self.assertEqual(result.error_code, "STRUCTURED_OUTPUT_FAILED")
+
+    async def test_child_clarification_is_machine_readable(self):
+        runner, agent = _runner(ScriptedLLM(responses=[LLMResponse(content="", tool_calls=(
+            ToolCall("q1", "request_clarification", {"missing_info": "Which file?"}),
+        ))]))
+        result = await runner.run(_request(agent.name), principal=_principal(), session_id="s-1")
+        self.assertEqual(result.status, "need_clarification")
+        self.assertEqual(result.missing_info, "Which file?")
+
     async def test_runner_timeout(self):
         class SlowProvider:
             async def complete(

@@ -12,7 +12,7 @@ from agent_memory.provider import FauxProvider
 from agent_memory.session import SessionStore
 
 from muti_agent.core.llm import LLMResponse, ScriptedLLM
-from muti_agent.core.models import ToolCall, Usage
+from muti_agent.core.models import ChatMessage, ToolCall, Usage
 from muti_agent.harness import CompactionPolicy, FunctionToolExecutor
 from muti_agent.harness.tools import HarnessToolContext
 from muti_agent.session import (
@@ -32,6 +32,7 @@ from muti_agent.session import (
     ThreadBusyError,
     ThreadSnapshot,
     ThreadSnapshotter,
+    TurnCheckpoint,
 )
 from muti_agent.session.locks import KeyLocks
 
@@ -73,6 +74,25 @@ def _send_executor(calls: list, *, crash: bool = True) -> FunctionToolExecutor:
         name="send",
         description="non-idempotent email send",
         parameters={"type": "object", "properties": {"to": {"type": "string"}}},
+        handler=send,
+    )
+    return executor
+
+
+def _failing_executor(calls: list, *, timeout: bool = True) -> FunctionToolExecutor:
+    executor = FunctionToolExecutor()
+
+    async def send(arguments, context):
+        calls.append(dict(arguments))
+        if not timeout:
+            raise RuntimeError("temporary tool failure")
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    executor.register(
+        name="send",
+        description="send that fails or exceeds the tool deadline",
+        parameters={"type": "object", "properties": {}},
         handler=send,
     )
     return executor
@@ -411,6 +431,345 @@ class RecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 1)
 
 
+class CompletionSafetyTest(unittest.IsolatedAsyncioTestCase):
+    async def _checkpointed_write(self, *, status="uncertain", reconciler=None):
+        sent: list = []
+        provider = _RecordingProvider([LLMResponse(content="unexpected answer")])
+        runner, repository, _ = _runner(
+            provider,
+            _send_executor(sent, crash=False),
+            side_effects={"send": "side_effect_write"},
+            reconciler=reconciler,
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+        call = ToolCall(id="c1", name="send", arguments={"to": "a@b"})
+        intent = await runner.journal.plan(
+            thread_id=thread.thread_id,
+            turn_id=turn.turn_id,
+            epoch=turn.epoch,
+            tool_call_id=call.id,
+            step_seq=1,
+            tool_name=call.name,
+            arguments=call.arguments,
+            side_effect_level="side_effect_write",
+        )
+        if status != "planned":
+            await runner.journal.mark_dispatched(intent, turn.epoch)
+            if status == "uncertain":
+                await runner.journal.mark_uncertain(intent, turn.epoch, "timeout")
+            elif status == "failed":
+                await runner.journal.mark_failed(intent, turn.epoch, "tool error")
+            elif status == "committed":
+                await runner.journal.commit(intent, turn.epoch, "sent")
+            elif status == "reconciled":
+                await runner.journal.reconcile(intent, turn.epoch, content="sent")
+        await repository.save_checkpoint(
+            TurnCheckpoint(
+                checkpoint_id="cp-final",
+                thread_id=thread.thread_id,
+                turn_id=turn.turn_id,
+                epoch=turn.epoch,
+                turn_index=2,
+                tool_calls=1,
+                messages=[
+                    ChatMessage(role="user", content="send it").to_dict(),
+                    ChatMessage(role="assistant", content="", tool_calls=(call,)).to_dict(),
+                    ChatMessage(
+                        role="tool", content="timeout", tool_call_id=call.id,
+                        name=call.name, is_error=True,
+                    ).to_dict(),
+                    ChatMessage(role="assistant", content="already sent").to_dict(),
+                ],
+            )
+        )
+        return runner, repository, provider, sent, turn
+
+    async def test_tool_timeout_or_failure_then_final_answer_waits_for_evidence(self):
+        for reconciler, timeout in (
+            (None, True), (_UnknownReconciler(), True),
+            (None, False), (_UnknownReconciler(), False),
+        ):
+            with self.subTest(reconciler=type(reconciler).__name__, timeout=timeout):
+                sent: list = []
+                provider = _RecordingProvider([
+                    LLMResponse(tool_calls=(ToolCall(id="c1", name="send", arguments={}),)),
+                    LLMResponse(content="already sent"),
+                ])
+                runner, repository, _ = _runner(
+                    provider, _failing_executor(sent, timeout=timeout),
+                    tool_timeout_sec=0.01,
+                    side_effects={"send": "side_effect_write"}, reconciler=reconciler,
+                )
+                session = await runner.create_session()
+                thread = await runner.create_thread(session.session_id)
+                turn = await runner.submit(thread.thread_id, "send it")
+                outcome = await runner.run_turn(turn.turn_id)
+
+                self.assertEqual(outcome.result.status, "completed")
+                self.assertEqual(len(provider.calls), 2)
+                self.assertTrue(provider.calls[1][-1].is_error)
+                self.assertEqual(outcome.status, "waiting_human")
+                self.assertEqual(outcome.turn.awaiting_human, ["c1"])
+                self.assertIsNotNone(outcome.turn.resume_token)
+                self.assertIsNone(outcome.turn.ended_at)
+                self.assertEqual(len(sent), 1)
+                intent = await repository.load_intent(turn.turn_id, "c1")
+                self.assertEqual(intent.status, "uncertain")
+                checkpoint = await repository.load_checkpoint(turn.turn_id)
+                self.assertEqual(checkpoint.messages[-1]["content"], "already sent")
+                await runner.resolve_intent(turn.turn_id, "c1", content="confirmed sent")
+                final = await runner.resume_turn(turn.turn_id, outcome.turn.resume_token)
+                self.assertEqual(final.status, "completed")
+                self.assertTrue(final.checkpoint_used)
+                self.assertEqual(len(provider.calls), 2)
+                self.assertEqual(len(sent), 1)
+                checkpoint = await repository.load_checkpoint(turn.turn_id)
+                self.assertEqual(checkpoint.messages[-2]["content"], "confirmed sent")
+
+    async def test_final_checkpoint_with_unresolved_write_cannot_complete(self):
+        for status in ("dispatched", "uncertain", "failed"):
+            for reconciler in (None, _UnknownReconciler()):
+                with self.subTest(status=status, reconciler=type(reconciler).__name__):
+                    runner, repository, provider, sent, turn = await self._checkpointed_write(
+                        status=status, reconciler=reconciler,
+                    )
+                    outcome = await runner.recover_turn(turn.turn_id)
+                    self.assertEqual(outcome.status, "waiting_human")
+                    self.assertTrue(outcome.checkpoint_used)
+                    self.assertEqual(outcome.turn.awaiting_human, ["c1"])
+                    self.assertIsNotNone(outcome.turn.resume_token)
+                    self.assertEqual(provider.calls, [])
+                    self.assertEqual(sent, [])
+                    checkpoint = await repository.load_checkpoint(turn.turn_id)
+                    self.assertEqual(checkpoint.messages[-1]["content"], "already sent")
+
+    async def test_applied_timeout_can_complete_without_retry(self):
+        sent: list = []
+        provider = _RecordingProvider([
+            LLMResponse(tool_calls=(ToolCall(id="c1", name="send", arguments={}),)),
+            LLMResponse(content="already sent"),
+        ])
+        runner, repository, _ = _runner(
+            provider, _failing_executor(sent), tool_timeout_sec=0.01,
+            side_effects={"send": "side_effect_write"}, reconciler=_AppliedReconciler(),
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+        outcome = await runner.run_turn(turn.turn_id)
+        self.assertEqual(outcome.status, "completed")
+        self.assertEqual(len(sent), 1)
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "reconciled")
+        self.assertEqual(intent.external_ref_id, "mail-1")
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertFalse(checkpoint.messages[-2]["is_error"])
+        self.assertEqual(checkpoint.messages[-2]["content"], intent.result_content)
+
+    async def test_applied_final_checkpoint_is_patched_with_current_epoch(self):
+        runner, repository, provider, sent, turn = await self._checkpointed_write(
+            reconciler=_AppliedReconciler(),
+        )
+        outcome = await runner.recover_turn(turn.turn_id)
+        self.assertEqual(outcome.status, "completed")
+        self.assertTrue(outcome.checkpoint_used)
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(sent, [])
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertEqual(checkpoint.epoch, outcome.turn.epoch)
+        self.assertFalse(checkpoint.messages[-2]["is_error"])
+        self.assertEqual(checkpoint.messages[-2]["content"], "downstream confirmed the send")
+
+    async def test_terminal_writes_do_not_require_another_reconciliation(self):
+        for status in ("committed", "reconciled"):
+            with self.subTest(status=status):
+                runner, _, provider, sent, turn = await self._checkpointed_write(status=status)
+                outcome = await runner.recover_turn(turn.turn_id)
+                self.assertEqual(outcome.status, "completed")
+                self.assertEqual(provider.calls, [])
+                self.assertEqual(sent, [])
+
+    async def test_not_applied_final_checkpoint_enters_safe_retry(self):
+        class NotApplied:
+            async def reconcile(self, intent):
+                return Reconciliation("not_applied")
+
+        for status in ("uncertain", "planned"):
+            with self.subTest(status=status):
+                runner, repository, provider, sent, turn = await self._checkpointed_write(
+                    status=status, reconciler=NotApplied(),
+                )
+                provider.responses = [
+                    LLMResponse(tool_calls=(ToolCall(id="c2", name="send", arguments={"to": "a@b"}),)),
+                    LLMResponse(content="sent after retry"),
+                ]
+                outcome = await runner.recover_turn(turn.turn_id)
+                self.assertEqual(outcome.status, "completed")
+                self.assertEqual(outcome.final_message.content, "sent after retry")
+                self.assertEqual(len(sent), 1)
+                self.assertFalse(any(message.content == "already sent" for message in provider.calls[0]))
+                intent = await repository.load_intent(turn.turn_id, "c1")
+                self.assertEqual(intent.status, "committed")
+                self.assertEqual(intent.epoch, outcome.turn.epoch)
+                self.assertEqual(intent.attempt_count, 1 if status == "planned" else 2)
+
+    async def test_not_applied_timeout_cannot_succeed_on_final_text(self):
+        class NotApplied:
+            async def reconcile(self, intent):
+                return Reconciliation("not_applied")
+
+        sent: list = []
+        provider = _RecordingProvider([
+            LLMResponse(tool_calls=(ToolCall(id="c1", name="send", arguments={}),)),
+            LLMResponse(content="already sent"),
+        ])
+        runner, repository, _ = _runner(
+            provider, _failing_executor(sent), tool_timeout_sec=0.01,
+            side_effects={"send": "side_effect_write"}, reconciler=NotApplied(),
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+        outcome = await runner.run_turn(turn.turn_id)
+        self.assertEqual(outcome.status, "waiting_human")
+        self.assertEqual(outcome.turn.awaiting_human, ["c1"])
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "planned")
+        runner.tools = _send_executor(sent, crash=False)
+        provider.responses = [
+            LLMResponse(tool_calls=(ToolCall(id="c2", name="send", arguments={}),)),
+            LLMResponse(content="really sent"),
+        ]
+        final = await runner.resume_turn(turn.turn_id, outcome.turn.resume_token)
+        self.assertEqual(final.status, "completed")
+        self.assertEqual(final.final_message.content, "really sent")
+        self.assertEqual(len(sent), 2)
+
+    async def test_recoverable_safe_tool_errors_do_not_fail_the_turn(self):
+        for level, timeout in (
+            ("read_only", True), ("read_only", False),
+            ("idempotent_write", True), ("idempotent_write", False),
+        ):
+            with self.subTest(level=level, timeout=timeout):
+                calls: list = []
+                provider = _RecordingProvider([
+                    LLMResponse(tool_calls=(ToolCall(id="c1", name="send", arguments={}),)),
+                    LLMResponse(content="recovered with other evidence"),
+                ])
+                runner, _, _ = _runner(
+                    provider, _failing_executor(calls, timeout=timeout),
+                    tool_timeout_sec=0.01, side_effects={"send": level},
+                )
+                session = await runner.create_session()
+                thread = await runner.create_thread(session.session_id)
+                turn = await runner.submit(thread.thread_id, "read it")
+                outcome = await runner.run_turn(turn.turn_id)
+                self.assertEqual(outcome.status, "completed")
+                self.assertEqual(outcome.result.tool_errors, 1)
+                self.assertIsNone(outcome.turn.resume_token)
+                self.assertEqual(outcome.turn.awaiting_human, [])
+
+    async def test_cancel_during_reconciliation_wins_over_waiting_human(self):
+        runner, repository, provider, sent, turn = await self._checkpointed_write()
+
+        class CancelThenUnknown:
+            async def reconcile(self, intent):
+                await runner.cancel(turn.turn_id, hard=False)
+                return Reconciliation("unknown")
+
+        runner.reconciler = CancelThenUnknown()
+        outcome = await runner.recover_turn(turn.turn_id)
+        self.assertEqual(outcome.status, "cancelled")
+        self.assertIsNone(outcome.turn.resume_token)
+        self.assertEqual(outcome.turn.awaiting_human, [])
+        self.assertEqual(provider.calls, [])
+        self.assertEqual(sent, [])
+        stored = await repository.load_turn(turn.turn_id)
+        self.assertEqual(stored.status, "cancelled")
+        again = await runner.recover_turn(turn.turn_id)
+        self.assertEqual(again.status, "cancelled")
+        self.assertEqual(sent, [])
+
+    async def test_cancel_wins_during_tool_retry_and_shielded_completion(self):
+        for phase in ("tool_retry", "completion"):
+            with self.subTest(phase=phase):
+                sent: list = []
+                responses = [LLMResponse(tool_calls=(
+                    ToolCall(id="c1", name="send", arguments={}),
+                ))]
+                if phase == "tool_retry":
+                    responses.append(LLMResponse(tool_calls=(
+                        ToolCall(id="c2", name="send", arguments={}),
+                    )))
+                responses.append(LLMResponse(content="already sent"))
+                provider = _RecordingProvider(responses)
+                runner, repository, _ = _runner(
+                    provider, _failing_executor(sent), tool_timeout_sec=0.01,
+                    side_effects={"send": "side_effect_write"},
+                )
+                session = await runner.create_session()
+                thread = await runner.create_thread(session.session_id)
+                turn = await runner.submit(thread.thread_id, "send it")
+
+                class CancelThenUnknown:
+                    async def reconcile(self, intent):
+                        await runner.cancel(turn.turn_id, hard=False)
+                        return Reconciliation("unknown")
+
+                runner.reconciler = CancelThenUnknown()
+                outcome = await runner.run_turn(turn.turn_id)
+                self.assertEqual(outcome.status, "cancelled")
+                self.assertIsNone(outcome.turn.resume_token)
+                self.assertEqual(outcome.turn.awaiting_human, [])
+                self.assertEqual(len(provider.calls), 2)
+                self.assertEqual(len(sent), 1)
+                stored = await repository.load_turn(turn.turn_id)
+                self.assertEqual(stored.status, "cancelled")
+                intent = await repository.load_intent(turn.turn_id, "c1")
+                self.assertEqual(intent.status, "uncertain")
+                again = await runner.recover_turn(turn.turn_id)
+                self.assertEqual(again.status, "cancelled")
+                self.assertEqual(len(sent), 1)
+
+    async def test_completion_reconciliation_respects_fencing(self):
+        sent: list = []
+        provider = _RecordingProvider([
+            LLMResponse(tool_calls=(ToolCall(id="c1", name="send", arguments={}),)),
+            LLMResponse(content="already sent"),
+        ])
+        runner, repository, _ = _runner(
+            provider, _failing_executor(sent), tool_timeout_sec=0.01,
+            side_effects={"send": "side_effect_write"},
+        )
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "send it")
+
+        class StealThenApplied:
+            async def reconcile(self, intent):
+                def steal(current):
+                    current.epoch += 1
+                    current.lease_owner = "worker-2"
+                    current.lease_expire_at = current.updated_at + 3600
+                    return current
+
+                await repository.update_turn(turn.turn_id, steal)
+                return Reconciliation("applied", content="confirmed")
+
+        runner.reconciler = StealThenApplied()
+        outcome = await runner.run_turn(turn.turn_id)
+        self.assertTrue(outcome.lease_lost)
+        self.assertEqual(outcome.turn.lease_owner, "worker-2")
+        self.assertEqual(outcome.turn.status, "running")
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "uncertain")
+        checkpoint = await repository.load_checkpoint(turn.turn_id)
+        self.assertLess(checkpoint.epoch, outcome.turn.epoch)
+        self.assertTrue(checkpoint.messages[-2]["is_error"])
+
+
 class ControlTest(unittest.IsolatedAsyncioTestCase):
     async def test_pause_and_resume_from_checkpoint(self):
         refs: dict = {}
@@ -652,7 +1011,8 @@ class CancelReclamationTest(unittest.IsolatedAsyncioTestCase):
             ]
         )
         runner, repository, _ = _runner(
-            provider, executor, cancel_poll_interval_sec=0.02
+            provider, executor, cancel_poll_interval_sec=0.02,
+            side_effects={"slow": "side_effect_write"},
         )
         session = await runner.create_session()
         thread = await runner.create_thread(session.session_id)

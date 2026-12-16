@@ -25,7 +25,7 @@ from muti_agent.core import (
     Usage,
 )
 from muti_agent.core.config import AuthorityPolicy, Limits
-from muti_agent.core.models import DispatchRequest
+from muti_agent.core.models import DispatchRequest, TaskGoal, TaskLedger, UserRequest
 from muti_agent.core.prompts import CHILD_BOUNDARY_INSTRUCTION, build_child_messages
 
 
@@ -137,6 +137,75 @@ class CoreContractsTest(unittest.TestCase):
         self.assertEqual(messages[0].role, "system")
         self.assertIn(CHILD_BOUNDARY_INSTRUCTION, messages[0].content)
         self.assertIn("检查认证流程", messages[-1].content)
+
+
+class TaskAcceptanceTest(unittest.TestCase):
+    def test_goal_and_request_contracts_round_trip(self):
+        goal = TaskGoal("verify", "check", "json", False, {"type": "object"}, ("build",))
+        request = DispatchRequest("scout", "check", "json", goals=(goal,), allow_partial=True,
+                                  goal_id="parent", required=False)
+        self.assertEqual(DispatchRequest.from_dict(request.to_dict()), request)
+        user = UserRequest("check", "s-1", Principal("u-1"), goals=(goal,), allow_partial=True,
+                           output_schema={"type": "object"})
+        self.assertEqual(UserRequest.from_dict(user.to_dict()), user)
+        self.assertTrue(DispatchRequest.from_dict({"agent": "scout", "task_objective": "x",
+                                                   "expected_output": "text"}).required)
+
+    def test_partial_success_is_usable_but_not_complete(self):
+        result = SubAgentResult(status="partial_success", summary="partial")
+        self.assertTrue(result.is_success)
+        self.assertFalse(result.is_complete)
+
+    def test_alternative_attempt_must_have_explicit_same_goal_id(self):
+        ledger = TaskLedger()
+        first = ledger.start({"goal_id": "g", "task_objective": "check", "expected_output": "text"}, "c1", "a")
+        first.result = SubAgentResult.failure("error", "READ_ERROR")
+        second = ledger.start({"goal_id": "g", "task_objective": "check", "expected_output": "text"}, "c2", "b")
+        second.result = SubAgentResult.success("verified")
+        self.assertEqual(ledger.assess().status, "success")
+        self.assertEqual(len(ledger.assess().warnings), 1)
+        unrelated = ledger.start({"task_objective": "check", "expected_output": "text"}, "c3", "b")
+        unrelated.result = SubAgentResult.failure("another failed task", "READ_ERROR")
+        self.assertEqual(ledger.assess().status, "failed")
+
+    def test_unknown_side_effect_cannot_be_overwritten_by_later_success(self):
+        ledger = TaskLedger()
+        arguments = {"goal_id": "write", "task_objective": "change", "expected_output": "receipt"}
+        first = ledger.start(arguments, "c1", "writer")
+        first.result = SubAgentResult.failure("unknown", "SIDE_EFFECT_UNCERTAIN")
+        second = ledger.start(arguments, "c2", "writer")
+        self.assertEqual(second.result.error_code, "SIDE_EFFECT_UNCERTAIN")
+        second.result = SubAgentResult.success("claimed")
+        self.assertIsNone(ledger.assess().status)
+        self.assertEqual(ledger.assess().execution_status, "waiting")
+
+    def test_failed_dependency_is_not_executed_and_can_resume_after_recovery(self):
+        ledger = TaskLedger((TaskGoal("build", "build", "text"),
+                             TaskGoal("verify", "verify", "text", depends_on=("build",))))
+        verify = ledger.start({"goal_id": "verify", "task_objective": "verify", "expected_output": "text"}, "c1", "tester")
+        self.assertEqual(verify.result.error_code, "DEPENDENCY_UNMET")
+        build = ledger.start({"goal_id": "build", "task_objective": "build", "expected_output": "text"}, "c2", "writer")
+        build.result = SubAgentResult.success("built")
+        verify = ledger.start({"goal_id": "verify", "task_objective": "verify", "expected_output": "text"}, "c3", "tester")
+        self.assertIsNone(verify.result)
+        verify.result = SubAgentResult.success("passed")
+        self.assertEqual(ledger.assess().status, "success")
+
+    def test_auxiliary_success_cannot_make_failed_required_work_partial(self):
+        ledger = TaskLedger((TaskGoal("required"), TaskGoal("optional", required=False)))
+        required = ledger.start({"goal_id": "required", "task_objective": "x", "expected_output": "y"}, "c1", "a")
+        required.result = SubAgentResult.failure("failed", "READ_ERROR")
+        optional = ledger.start({"goal_id": "optional", "task_objective": "x", "expected_output": "y"}, "c2", "b")
+        optional.result = SubAgentResult.success("ok")
+        self.assertEqual(ledger.assess(allow_partial=True).status, "failed")
+
+    def test_warning_round_trip_and_nested_propagation(self):
+        result = SubAgentResult.success("verified", warnings=("auxiliary failure",))
+        self.assertEqual(SubAgentResult.from_json(result.to_json()).warnings, result.warnings)
+        ledger = TaskLedger()
+        attempt = ledger.start({"task_objective": "check", "expected_output": "text"}, "c1", "lead")
+        attempt.result = result
+        self.assertIn("auxiliary failure", ledger.assess().warnings)
 
 
 class CoreAsyncContractsTest(unittest.IsolatedAsyncioTestCase):

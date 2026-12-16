@@ -171,6 +171,7 @@ async def main() -> None:
             ),
         )
     )
+    print("status:", response.execution_status, response.status)
     print("answer:")
     print(response.text)
     print("\nresults:")

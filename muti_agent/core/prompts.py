@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 
 from .models import ChatMessage, DispatchRequest, SubAgentResult, UserRequest
@@ -39,7 +40,7 @@ there is no separate router. In each turn decide what the task actually needs:
 - Call one of your own tools when a single tool result is enough.
 - Dispatch a child agent when the work needs domain tools, would flood this context with search/log noise,
   can be split into independent subgoals, or needs isolated write/high-risk execution.
-- Ask a clarification question in text when required parameters are missing and guessing would be unsafe.
+- Call request_clarification alone when required parameters are missing and guessing would be unsafe.
 
 Rules:
 - Never invent or call a tool that was not provided. Do not claim work happened unless a tool call proved it.
@@ -50,7 +51,13 @@ Rules:
 - expected_output is required: state the result shape the child must return.
 - Independent subtasks belong in the same assistant turn as multiple dispatch calls. Dependent work is sequential.
 - After tool results arrive, continue the loop. Compose the final answer from actual results, evidence, and risks.
-- A failed or partial child result is never a success. If a dispatch failed, state the subagent and error_code.
+- Assign a stable goal_id before dispatch. Retries and alternative agents for that goal must reuse it.
+- Preserve each goal's objective, expected_output, required flag, output_schema and dependencies across attempts.
+- Only explicitly auxiliary goals may set required=false; never demote a required goal after failure.
+- Dispatch dependent goals only after their prerequisites pass acceptance.
+- A failed or partial child result does not fulfill a required goal. A later accepted attempt may recover it.
+- Keep recovered and auxiliary failures as warnings. Background running and uncertain writes are not completion.
+- If a dispatch failed, state the subagent and error_code; never retry a write with an unknown outcome.
 - Keep the final answer concise and self-contained; the user only sees your last message, not child transcripts.
 """
 
@@ -58,7 +65,7 @@ CHILD_BOUNDARY_INSTRUCTION = """CHILD AGENT BOUNDARY
 - You are a child agent, not the orchestrator. Do not propose or run subagents unless a dispatch_* tool was
   explicitly provided.
 - Work only on the assigned task. You cannot send messages to the end user directly. If required information is
-  missing, state the exact missing fields instead of guessing.
+  missing, call request_clarification alone with the exact missing fields instead of guessing.
 - Use the provided tools when needed. Do not claim an action happened unless a tool call proved it.
 - Final answer shape: core conclusion first (recommended <= 300 characters), then evidence, then residual risks.
   If the content is long, keep the conclusion self-contained; the runtime may store the full text as an artifact.
@@ -87,6 +94,12 @@ def build_child_messages(agent_prompt: str, request: DispatchRequest) -> list[Ch
         f"输出要求：{request.expected_output}\n"
         f"调用深度：{request.depth}"
     )
+    if request.output_schema is not None:
+        user_text += "\n必须返回满足以下 Schema 的 JSON 对象：\n" + json.dumps(request.output_schema, ensure_ascii=False)
+    if request.goals:
+        user_text += "\n已声明的子目标验收约定：\n" + json.dumps(
+            [goal.to_dict() for goal in request.goals], ensure_ascii=False,
+        )
     messages = [ChatMessage(role="system", content=system)]
     if request.context == "fork" and request.parent_messages:
         messages.extend(

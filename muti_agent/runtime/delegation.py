@@ -16,7 +16,7 @@ from ..core.models import (
     SubAgentResult,
 )
 from ..core.ports import Tracer
-from ..core.tools import ToolContext, ToolResult
+from ..core.tools import ToolContext, ToolResult, validate_arguments
 from .deadline import Deadline
 from .errors import classify_exception
 
@@ -63,14 +63,19 @@ class SubAgentTool:
     async def run(
         self, arguments: Mapping[str, object], context: ToolContext
     ) -> ToolResult:
+        errors = validate_arguments(self.spec, arguments)
+        if errors:
+            result = SubAgentResult.failure("；".join(errors), "INVALID_REQUEST", agent=self.agent.name)
+            return ToolResult(content=result.to_json(), is_error=True)
         result = await self.dispatch(
             task_objective=str(arguments.get("task_objective", "")),
             expected_output=str(arguments.get("expected_output", "")),
             context_summary=str(arguments.get("context_summary", "")),
             context=context,
             deadline=None,
+            output_schema=arguments.get("output_schema"),
         )
-        return ToolResult(content=result.to_json(), is_error=result.is_failure)
+        return ToolResult(content=result.to_json(), is_error=not result.is_complete)
 
     async def dispatch(
         self,
@@ -166,7 +171,7 @@ class SubAgentTool:
         except asyncio.TimeoutError:
             result = SubAgentResult.failure(
                 f"子 Agent（{self.agent.name}）执行超时（>{timeout:.3f}s）。",
-                "SUB_AGENT_TIMEOUT",
+                "SIDE_EFFECT_UNCERTAIN" if self.agent.acceptance_role == "writer" else "SUB_AGENT_TIMEOUT",
                 child_status="timed_out",
                 trace_id=context.trace_id,
                 agent=self.agent.name,

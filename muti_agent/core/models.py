@@ -121,6 +121,11 @@ class SubAgentResult:
     run_id: str | None = None
     trace_id: str | None = None
     agent: str | None = None
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def is_complete(self) -> bool:
+        return self.status == "success"
 
     @property
     def is_success(self) -> bool:
@@ -150,6 +155,8 @@ class SubAgentResult:
             payload["trace_id"] = self.trace_id
         if self.agent:
             payload["agent"] = self.agent
+        if self.warnings:
+            payload["warnings"] = list(self.warnings)
         return payload
 
     def to_json(self) -> str:
@@ -186,6 +193,7 @@ class SubAgentResult:
             run_id=data.get("run_id"),
             trace_id=data.get("trace_id"),
             agent=data.get("agent"),
+            warnings=tuple(data.get("warnings", ())),
         )
 
     @classmethod
@@ -199,6 +207,7 @@ class SubAgentResult:
         run_id: str | None = None,
         trace_id: str | None = None,
         agent: str | None = None,
+        warnings: tuple[str, ...] = (),
     ) -> SubAgentResult:
         return cls(
             status="success",
@@ -210,6 +219,7 @@ class SubAgentResult:
             run_id=run_id,
             trace_id=trace_id,
             agent=agent,
+            warnings=warnings,
         )
 
     @classmethod
@@ -254,6 +264,183 @@ class SubAgentResult:
 
 
 @dataclass(frozen=True)
+class TaskGoal:
+    goal_id: str
+    task_objective: str = ""
+    expected_output: str = ""
+    required: bool = True
+    output_schema: Mapping[str, Any] | None = None
+    depends_on: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "goal_id": self.goal_id,
+            "task_objective": self.task_objective,
+            "expected_output": self.expected_output,
+            "required": self.required,
+            "output_schema": dict(self.output_schema)
+            if self.output_schema is not None else None,
+            "depends_on": list(self.depends_on),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> TaskGoal:
+        return cls(
+            goal_id=str(data["goal_id"]),
+            task_objective=str(data.get("task_objective", "")),
+            expected_output=str(data.get("expected_output", "")),
+            required=data.get("required", True),
+            output_schema=data.get("output_schema"),
+            depends_on=tuple(data.get("depends_on", ())),
+        )
+
+
+@dataclass
+class TaskAttempt:
+    goal_id: str
+    tool_call_id: str
+    agent: str
+    required: bool
+    result: SubAgentResult | None = None
+    run_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "goal_id": self.goal_id,
+            "tool_call_id": self.tool_call_id,
+            "agent": self.agent,
+            "required": self.required,
+            "run_id": self.run_id,
+            "result": self.result.to_dict() if self.result is not None else None,
+        }
+
+
+@dataclass(frozen=True)
+class TaskAssessment:
+    status: EnvelopeStatus | None
+    execution_status: str = "completed"
+    error_code: str | None = None
+    unmet_goals: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+class TaskLedger:
+    def __init__(self, goals: tuple[TaskGoal, ...] = ()) -> None:
+        self.goals = {goal.goal_id: goal for goal in goals}
+        if len(self.goals) != len(goals):
+            raise ValueError("goal_id 必须唯一")
+        self.declared = bool(goals)
+        self.attempts: list[TaskAttempt] = []
+        self.missing_info: str | None = None
+        self.uncertain_side_effect = False
+
+    def start(self, arguments: Mapping[str, Any], call_id: str, agent: str) -> TaskAttempt:
+        if not isinstance(arguments, Mapping):
+            arguments = {}
+        goal_id = arguments.get("goal_id") or call_id
+        if not isinstance(goal_id, str):
+            goal_id = call_id
+        existing = self.goals.get(goal_id)
+        required = existing.required if existing is not None else arguments.get("required", True)
+        if not isinstance(required, bool):
+            required = True
+        attempt = TaskAttempt(goal_id, call_id, agent, required)
+        self.attempts.append(attempt)
+        objective = arguments.get("task_objective", "")
+        expected = arguments.get("expected_output", "")
+        schema = arguments.get("output_schema", existing.output_schema if existing else None)
+        dependencies = arguments.get("depends_on", existing.depends_on if existing else ())
+        depends_on = tuple(dependencies) if isinstance(dependencies, (list, tuple)) else ()
+        goal = TaskGoal(goal_id, objective, expected, required, schema, depends_on)
+        if self.declared and existing is None:
+            attempt.result = SubAgentResult.failure(
+                f"未声明的目标：{goal_id}", "INVALID_GOAL", agent=agent,
+                child_status="invalid_request",
+            )
+        elif existing is not None and (
+            ("required" in arguments and arguments["required"] != existing.required)
+            or (existing.task_objective and objective != existing.task_objective)
+            or (existing.expected_output and expected != existing.expected_output)
+            or schema != existing.output_schema
+            or depends_on != existing.depends_on
+        ):
+            attempt.result = SubAgentResult.failure(
+                f"目标 {goal_id} 的验收约定不可在重试时变更", "GOAL_CONTRACT_CHANGED",
+                agent=agent, child_status="invalid_request",
+            )
+        elif existing is None:
+            self.goals[goal_id] = goal
+        elif not existing.task_objective or not existing.expected_output:
+            self.goals[goal_id] = TaskGoal(
+                goal_id, existing.task_objective or objective,
+                existing.expected_output or expected, existing.required, existing.output_schema, existing.depends_on,
+            )
+        if attempt.result is None and any(
+            not any(item.goal_id == dependency and item.result is not None and item.result.is_complete
+                    for item in self.attempts)
+            for dependency in depends_on
+        ):
+            attempt.result = SubAgentResult.failure(
+                "前置目标尚未通过验收，未执行依赖任务。", "DEPENDENCY_UNMET", agent=agent,
+            )
+        if attempt.result is None and any(
+            item.goal_id == goal_id and item.result is not None
+            and item.result.error_code == "SIDE_EFFECT_UNCERTAIN" for item in self.attempts
+        ):
+            attempt.result = SubAgentResult.failure(
+                "同目标存在未确认的副作用，禁止盲目重试。", "SIDE_EFFECT_UNCERTAIN", agent=agent,
+            )
+        return attempt
+
+    def assess(self, *, allow_partial: bool = False) -> TaskAssessment:
+        warnings = tuple(
+            f"{attempt.agent} [{attempt.goal_id}] "
+            f"({attempt.result.error_code or attempt.result.status}): {attempt.result.summary}"
+            for attempt in self.attempts
+            if attempt.result is not None and attempt.result.status != "success"
+        )
+        warnings += tuple(
+            warning for item in self.attempts if item.result is not None for warning in item.result.warnings
+        )
+        warnings += tuple(
+            f"{item.agent} [{item.goal_id}] 辅助任务仍在运行"
+            for item in self.attempts if not item.required and item.result is None
+        )
+        unmet = []
+        pending = False
+        clarification = False
+        useful = False
+        for goal in self.goals.values():
+            attempts = [item for item in self.attempts if item.goal_id == goal.goal_id]
+            satisfied = any(item.result is not None and item.result.status == "success" for item in attempts)
+            if goal.required:
+                useful = useful or satisfied or any(
+                    item.result is not None and item.result.status == "partial_success" for item in attempts
+                )
+                pending = pending or any(item.result is None for item in attempts)
+                if not satisfied:
+                    unmet.append(goal.goal_id)
+                    clarification = clarification or bool(
+                        attempts and attempts[-1].result is not None
+                        and attempts[-1].result.status == "need_clarification"
+                    )
+        uncertain = self.uncertain_side_effect or any(
+            item.result is not None and item.result.error_code == "SIDE_EFFECT_UNCERTAIN"
+            for item in self.attempts
+        )
+        if uncertain:
+            return TaskAssessment(None, "waiting", "SIDE_EFFECT_UNCERTAIN", tuple(unmet), warnings)
+        if self.missing_info or clarification:
+            return TaskAssessment("need_clarification", "waiting", "MISSING_INFORMATION", tuple(unmet), warnings)
+        if pending:
+            return TaskAssessment(None, "running", "BACKGROUND_PENDING", tuple(unmet), warnings)
+        if unmet:
+            status = "partial_success" if allow_partial and useful else "failed"
+            return TaskAssessment(status, "completed", "REQUIRED_GOAL_UNMET", tuple(unmet), warnings)
+        return TaskAssessment("success", warnings=warnings)
+
+
+@dataclass(frozen=True)
 class ToolSpec:
     name: str
     description: str
@@ -268,6 +455,16 @@ class ToolSpec:
                 "parameters": dict(self.parameters),
             },
         }
+
+
+CLARIFICATION_SPEC = ToolSpec(
+    name="request_clarification",
+    description="缺少必要信息时停止执行并向用户请求补充；必须单独调用。",
+    parameters={
+        "type": "object", "properties": {"missing_info": {"type": "string", "minLength": 1}},
+        "required": ["missing_info"], "additionalProperties": False,
+    },
+)
 
 
 @dataclass(frozen=True)
@@ -347,6 +544,21 @@ DISPATCH_PARAMETERS: Mapping[str, Any] = {
             "type": "string",
             "description": "期望返回的结果形态，如“Markdown 汇总表格 + 核心结论”。",
         },
+        "goal_id": {
+            "type": "string", "minLength": 1,
+            "description": "稳定的目标标识；重试或替代方案必须复用，不能变更验收条件。",
+        },
+        "required": {
+            "type": "boolean",
+            "description": "是否为必需目标，默认 true；已声明目标的必需性不可变更。",
+        },
+        "output_schema": {
+            "type": "object", "description": "结构化结果必须满足的 Schema 约束。",
+        },
+        "depends_on": {
+            "type": "array", "items": {"type": "string", "minLength": 1},
+            "description": "必须先通过验收的目标 ID；依赖任务不得并行启动。",
+        },
     },
     "required": ["task_objective", "expected_output"],
     "additionalProperties": False,
@@ -423,6 +635,10 @@ class DispatchRequest:
     timeout_sec: float | None = None
     parent_messages: tuple[ChatMessage, ...] = ()
     output_schema: Mapping[str, Any] | None = None
+    goals: tuple[TaskGoal, ...] = ()
+    allow_partial: bool = False
+    goal_id: str | None = None
+    required: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -442,6 +658,10 @@ class DispatchRequest:
             "output_schema": dict(self.output_schema)
             if self.output_schema is not None
             else None,
+            "goals": [goal.to_dict() for goal in self.goals],
+            "allow_partial": self.allow_partial,
+            "goal_id": self.goal_id,
+            "required": self.required,
         }
 
     @classmethod
@@ -463,6 +683,10 @@ class DispatchRequest:
                 if isinstance(message, Mapping)
             ),
             output_schema=data.get("output_schema"),
+            goals=tuple(TaskGoal.from_dict(goal) for goal in data.get("goals", ())),
+            allow_partial=data.get("allow_partial", False),
+            goal_id=data.get("goal_id"),
+            required=data.get("required", True),
         )
 
 
@@ -472,6 +696,9 @@ class UserRequest:
     session_id: str
     principal: Principal
     chat_history: tuple[ChatMessage, ...] = ()
+    goals: tuple[TaskGoal, ...] = ()
+    allow_partial: bool = False
+    output_schema: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -479,6 +706,9 @@ class UserRequest:
             "session_id": self.session_id,
             "principal": self.principal.to_dict(),
             "chat_history": [message.to_dict() for message in self.chat_history],
+            "goals": [goal.to_dict() for goal in self.goals],
+            "allow_partial": self.allow_partial,
+            "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
         }
 
     @classmethod
@@ -492,4 +722,7 @@ class UserRequest:
                 for message in data.get("chat_history", [])
                 if isinstance(message, Mapping)
             ),
+            goals=tuple(TaskGoal.from_dict(goal) for goal in data.get("goals", ())),
+            allow_partial=data.get("allow_partial", False),
+            output_schema=data.get("output_schema"),
         )

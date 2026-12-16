@@ -17,10 +17,14 @@ from ..core.models import (
     AgentDefinition,
     Artifact,
     ChatMessage,
+    CLARIFICATION_SPEC,
     DispatchRequest,
     Principal,
     SUMMARY_RECOMMENDED_CHARS,
     SubAgentResult,
+    TaskAssessment,
+    TaskAttempt,
+    TaskLedger,
     ToolCall,
     Usage,
     new_id,
@@ -37,6 +41,8 @@ from ..core.tools import (
     ToolContext,
     ToolRegistry,
     ToolResult,
+    validate_arguments,
+    validate_output,
 )
 from ..core.ports import Tracer
 from ..harness import (
@@ -81,7 +87,7 @@ class _NestedSubAgentTool:
             executor.runner.tracer,
         )
 
-    async def run(self, arguments, context):
+    async def run(self, arguments, context, *, attempt: TaskAttempt):
         task = arguments.get("task_objective")
         expected = arguments.get("expected_output")
         summary = arguments.get("context_summary")
@@ -91,12 +97,15 @@ class _NestedSubAgentTool:
             context_summary=str(summary).strip() if summary is not None else "",
             context=context,
             deadline=self.executor.deadline,
+            output_schema=self.executor.ledger.goals[attempt.goal_id].output_schema,
         )
+        attempt.result = result
+        attempt.run_id = result.run_id
         self.executor.nested_usage = self.executor.nested_usage + (
             result.usage or Usage()
         )
         return ToolResult(
-            content=result.to_json(), is_error=result.is_failure
+            content=result.to_json(), is_error=not result.is_complete
         )
 
 
@@ -114,6 +123,7 @@ class _ChildToolExecutor:
         depth: int,
         parent_messages: tuple[ChatMessage, ...],
         deadline: Deadline | None = None,
+        ledger: TaskLedger | None = None,
     ) -> None:
         self.runner = runner
         self.agent = agent
@@ -123,7 +133,10 @@ class _ChildToolExecutor:
         self.depth = depth
         self.parent_messages = parent_messages
         self.deadline = deadline
+        self.ledger = ledger if ledger is not None else TaskLedger()
         self.tools = runner._child_tools(agent, principal)
+        if CLARIFICATION_SPEC.name in self.tools:
+            raise AgentConfigurationError("工具名与澄清工具冲突")
         self._inject_nested_dispatch()
         if runner.blackboard_hooks is not None:
             self.tools.setdefault(
@@ -163,17 +176,51 @@ class _ChildToolExecutor:
             self.tools[name] = _NestedSubAgentTool(child, self)
 
     def specs(self):
-        return tuple(tool.spec for tool in self.tools.values())
+        return (*tuple(tool.spec for tool in self.tools.values()), CLARIFICATION_SPEC)
 
     async def execute(
         self, call: ToolCall, context: HarnessToolContext
     ) -> HarnessToolResult:
+        if any(item.name == CLARIFICATION_SPEC.name for item in context.turn_calls):
+            if call.name != CLARIFICATION_SPEC.name:
+                return HarnessToolResult(content="本轮需要补充信息，未执行其他工具。", terminate=True)
+            errors = validate_arguments(CLARIFICATION_SPEC, call.arguments)
+            if errors or not str(call.arguments.get("missing_info", "")).strip():
+                return HarnessToolResult(content="澄清参数不合法。", is_error=True)
+            self.ledger.missing_info = call.arguments["missing_info"].strip()
+            return HarnessToolResult(content=self.ledger.missing_info, terminate=True)
         tool = self.tools.get(call.name)
         if tool is None:
+            if call.name.startswith("dispatch_"):
+                attempt = self.ledger.start(call.arguments, call.id, call.name[9:])
+                attempt.result = SubAgentResult.failure(
+                    f"未知或未授权工具：{call.name}", "UNKNOWN_AGENT", agent=attempt.agent,
+                )
             raise KeyError(call.name)
+        attempt = None
+        if isinstance(tool, _NestedSubAgentTool):
+            attempt = self.ledger.start(call.arguments, call.id, tool.agent.name)
+            errors = validate_arguments(tool.spec, call.arguments)
+            if errors:
+                attempt.result = SubAgentResult.failure("；".join(errors), "INVALID_REQUEST", agent=tool.agent.name)
+            if attempt.result is not None:
+                return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
 
+        is_writer_tool = tool.mutation or (
+            isinstance(tool, _NestedSubAgentTool) and tool.agent.acceptance_role == "writer"
+        )
+        if is_writer_tool and self.ledger.uncertain_side_effect:
+            if attempt is not None:
+                attempt.result = SubAgentResult.failure(
+                    "存在未确认副作用，禁止启动新的写任务。", "SIDE_EFFECT_UNCERTAIN", agent=attempt.agent,
+                )
+                return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
+            return HarnessToolResult(content="存在未确认副作用，禁止继续写入。", is_error=True)
         guard = self.runner._authority_guard(tool)
         if guard is not None:
+            if attempt is not None:
+                attempt.result = SubAgentResult.failure(guard, "AUTHORITY_DENIED", agent=attempt.agent)
+                return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
             return HarnessToolResult(content=guard, is_error=True)
 
         tool_context = ToolContext(
@@ -189,7 +236,26 @@ class _ChildToolExecutor:
             parent_messages=self.parent_messages,
             cancel_event=context.cancel_event,
         )
-        outcome = await tool.run(call.arguments, tool_context)
+        try:
+            if attempt is not None:
+                outcome = await tool.run(call.arguments, tool_context, attempt=attempt)
+            else:
+                outcome = await tool.run(call.arguments, tool_context)
+        except (Exception, asyncio.CancelledError):
+            if is_writer_tool:
+                self.ledger.uncertain_side_effect = True
+            if attempt is not None:
+                attempt.result = SubAgentResult.failure(
+                    "嵌套子任务执行中断。",
+                    "SIDE_EFFECT_UNCERTAIN" if is_writer_tool else "NESTED_DISPATCH_INTERRUPTED",
+                    agent=attempt.agent,
+                )
+            raise
+        if getattr(outcome, "attributes", {}).get("tool.side_effect_uncertain") or (
+            attempt is not None and attempt.result is not None
+            and attempt.result.error_code == "SIDE_EFFECT_UNCERTAIN"
+        ):
+            self.ledger.uncertain_side_effect = True
         signal = self.budget.record(call.name)
         if signal is BudgetSignal.SOFT_EXCEEDED:
             await self.runner._attention(
@@ -347,6 +413,7 @@ class ChildAgentRunner(ChildDispatcher):
                     if timeout_sec is not None
                     else None
                 ),
+                ledger=TaskLedger(request.goals),
             )
         except AgentConfigurationError as exc:
             return SubAgentResult.failure(
@@ -456,7 +523,7 @@ class ChildAgentRunner(ChildDispatcher):
         if result.status == "completed":
             content = (
                 result.final_message.content if result.final_message else ""
-            )
+            ) or executor.ledger.missing_info or ""
             return await self._finalize(
                 agent=agent,
                 request=request,
@@ -466,6 +533,7 @@ class ChildAgentRunner(ChildDispatcher):
                 tool_calls=result.tool_calls,
                 mutations=executor.mutations,
                 nested_usage=executor.nested_usage,
+                assessment=executor.ledger.assess(allow_partial=request.allow_partial),
                 run_id=run_id,
                 trace_id=trace_id,
                 started=started,
@@ -500,6 +568,8 @@ class ChildAgentRunner(ChildDispatcher):
         else:
             code = "LLM_ERROR"
             child_status = "failed"
+        if executor.ledger.uncertain_side_effect and result.status != "stopped":
+            code = "SIDE_EFFECT_UNCERTAIN"
         return SubAgentResult.failure(
             result.error or f"子 Agent 运行结束：{result.status}",
             code,
@@ -575,6 +645,7 @@ class ChildAgentRunner(ChildDispatcher):
         trace_id: str,
         started: float,
         nested_usage: Usage | None = None,
+        assessment: TaskAssessment | None = None,
     ) -> SubAgentResult:
         duration_ms = int((time.monotonic() - started) * 1000)
         nested = nested_usage or Usage()
@@ -586,6 +657,19 @@ class ChildAgentRunner(ChildDispatcher):
             duration_ms=duration_ms,
         )
         text = content.strip()
+        assessment = assessment or TaskAssessment("success")
+        if assessment.status == "need_clarification":
+            return replace(
+                SubAgentResult.need_clarification(text or "子任务需要补充信息。", agent=agent.name, trace_id=trace_id),
+                usage=usage, run_id=run_id, warnings=assessment.warnings,
+            )
+        if assessment.status not in ("success", "partial_success"):
+            return SubAgentResult(
+                status=assessment.status or "failed",
+                summary="子任务验收未通过：" + (", ".join(assessment.unmet_goals) or assessment.error_code or "未知原因"),
+                error_code=assessment.error_code, child_status="acceptance_failed",
+                usage=usage, run_id=run_id, trace_id=trace_id, agent=agent.name, warnings=assessment.warnings,
+            )
         if not text:
             return SubAgentResult.failure(
                 "子 Agent 返回空结果，按失败处理。",
@@ -632,6 +716,13 @@ class ChildAgentRunner(ChildDispatcher):
                     run_id=run_id,
                     agent=agent.name,
                 )
+            errors = validate_output(request.output_schema, parsed)
+            if errors:
+                return SubAgentResult.failure(
+                    "子 Agent 输出未通过 Schema 验收：" + "；".join(errors[:5]),
+                    "STRUCTURED_OUTPUT_FAILED", child_status="structured_output_failed",
+                    usage=usage, trace_id=trace_id, run_id=run_id, agent=agent.name,
+                )
             structured = parsed
             summary = str(parsed.get("summary") or "结构化输出已完成")
 
@@ -675,6 +766,13 @@ class ChildAgentRunner(ChildDispatcher):
                 + "…（完整输出见 artifacts）"
             )
 
+        if assessment.status == "partial_success":
+            return SubAgentResult(
+                status="partial_success", summary=summary, artifacts=artifacts,
+                structured_output=structured, usage=usage, run_id=run_id, trace_id=trace_id,
+                agent=agent.name, error_code=assessment.error_code, child_status="acceptance_failed",
+                warnings=assessment.warnings,
+            )
         return SubAgentResult.success(
             summary,
             artifacts=artifacts,
@@ -683,6 +781,7 @@ class ChildAgentRunner(ChildDispatcher):
             run_id=run_id,
             trace_id=trace_id,
             agent=agent.name,
+            warnings=assessment.warnings,
         )
 
     def _usage_exhausted(self, usage: Usage) -> bool:

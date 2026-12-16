@@ -26,7 +26,9 @@ from muti_agent.core import (
     cap_tool_result,
     validate_arguments,
 )
+from muti_agent.core.tools import validate_output
 from muti_agent.harness import HarnessToolContext, ToolRegistryExecutor
+from muti_agent.orchestration.presets import ADVISOR_SCHEMA, REVIEW_SCHEMA
 from muti_agent.runtime import NoopTracer
 from muti_agent.runtime.runner import (
     AgentConfigurationError,
@@ -228,6 +230,224 @@ class GuardedToolTest(unittest.IsolatedAsyncioTestCase):
     def test_cap_leaves_small_results_alone(self):
         result = ToolResult(content="abc")
         self.assertIs(cap_tool_result(result, 10), result)
+
+
+class OutputValidationTest(unittest.TestCase):
+    def test_missing_required_fields_report_output_paths(self):
+        self.assertEqual(validate_output(_ECHO_SCHEMA, {}), ["output.q 缺失"])
+        schema = {
+            "type": "object",
+            "properties": {"rows": {"type": "array", "items": _ECHO_SCHEMA}},
+            "required": ["rows"],
+        }
+        self.assertEqual(
+            validate_output(schema, {"rows": [{}]}), ["output.rows[0].q 缺失"]
+        )
+
+    def test_wrong_types_and_booleans_are_rejected(self):
+        for expected, value in (
+            ("object", []), ("array", {}), ("string", 1), ("boolean", 1),
+            ("integer", True), ("integer", 1.0), ("number", False),
+            ("number", "1"),
+        ):
+            with self.subTest(expected=expected, value=value):
+                errors = validate_output({"type": expected}, value)
+                self.assertTrue(errors)
+                self.assertIn(f"output 应为 {expected}", errors[0])
+
+    def test_nested_arrays_and_enums(self):
+        schema = {
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["P0", "P1"]},
+            },
+        }
+        self.assertEqual(validate_output(schema, [["P0", "P1"], []]), [])
+        errors = validate_output(schema, [["P2"]])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("output[0][0]", errors[0])
+        self.assertTrue(validate_output(schema, [[1]]))
+        self.assertTrue(validate_output(schema, ["P0"]))
+
+    def test_extra_fields_are_rejected_at_each_object_level(self):
+        schema = {
+            "type": "object",
+            "properties": {"entry": _ECHO_SCHEMA},
+            "additionalProperties": False,
+        }
+        errors = validate_output(schema, {"entry": {"q": "ok", "extra": 1}, "x": 1})
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("output.entry.extra" in error for error in errors))
+        self.assertTrue(any("output.x" in error for error in errors))
+        self.assertEqual(validate_output(schema, {"entry": {"q": "ok"}}), [])
+        self.assertEqual(validate_output({"additionalProperties": True}, {"x": 1}), [])
+
+    def test_numeric_and_length_bounds_are_inclusive(self):
+        cases = (
+            ({"type": "number", "minimum": 0.25, "maximum": 0.75},
+             (0.25, 0.75), (0, 1)),
+            ({"type": "integer", "minimum": -1, "maximum": 1},
+             (-1, 1), (-2, 2)),
+            ({"type": "string", "minLength": 1, "maxLength": 2},
+             ("a", "ab"), ("", "abc")),
+            ({"type": "array", "items": {"type": "integer"},
+              "minItems": 1, "maxItems": 2},
+             ([1], [1, 2]), ([], [1, 2, 3])),
+        )
+        for schema, valid, invalid in cases:
+            for value in valid:
+                with self.subTest(schema=schema, value=value):
+                    self.assertEqual(validate_output(schema, value), [])
+            for value in invalid:
+                with self.subTest(schema=schema, value=value):
+                    self.assertTrue(validate_output(schema, value))
+
+    def test_project_preset_schemas_accept_valid_outputs(self):
+        review = {
+            "verdict": "OK", "p0": 0, "p1": 0, "p2": 0,
+            "findings": [{"severity": "P2", "summary": "note", "evidence": "a:1"}],
+        }
+        advisor = {
+            "position": "agree", "evidence": ["a:1"], "risks": [],
+            "confidence": 0.8, "open_questions": [],
+        }
+        self.assertEqual(validate_output(REVIEW_SCHEMA, review), [])
+        self.assertEqual(validate_output(ADVISOR_SCHEMA, advisor), [])
+        self.assertTrue(validate_output(REVIEW_SCHEMA, {**review, "p0": True}))
+        self.assertTrue(validate_output(ADVISOR_SCHEMA, {**advisor, "confidence": 2}))
+        errors = validate_output(REVIEW_SCHEMA, {**review, "findings": [{}]})
+        self.assertTrue(any("output.findings[0].severity" in error for error in errors))
+
+    def test_annotations_are_ignored_without_inserting_defaults(self):
+        schema = {
+            **_ECHO_SCHEMA,
+            "title": "Report", "description": "An output report",
+            "default": {"q": "fallback"}, "examples": [{"q": "example"}],
+            "$comment": "annotation only", "deprecated": False,
+            "readOnly": True, "writeOnly": False,
+        }
+        value = {"q": "ok"}
+        self.assertEqual(validate_output(schema, value), [])
+        self.assertEqual(value, {"q": "ok"})
+        missing = {}
+        self.assertEqual(validate_output(schema, missing), ["output.q 缺失"])
+        self.assertEqual(missing, {})
+
+    def test_unsupported_keywords_fail_closed(self):
+        for keyword, constraint in (
+            ("const", 1), ("oneOf", [{"type": "integer"}]),
+            ("anyOf", [{}]), ("allOf", [{}]), ("not", {}),
+            ("$ref", "#/definitions/report"), ("format", "email"),
+            ("pattern", ".*"), ("multipleOf", 2), ("uniqueItems", True),
+            ("minProperties", 1), ("if", {}), ("unknown", True),
+        ):
+            with self.subTest(keyword=keyword):
+                errors = validate_output({keyword: constraint}, 1)
+                self.assertTrue(errors)
+                self.assertIn(f"schema.{keyword}", errors[0])
+                self.assertIn("不支持", errors[0])
+
+    def test_unused_nested_schemas_are_also_checked(self):
+        cases = (
+            ({"properties": {"optional": {"const": 1}}}, {},
+             "schema.properties.optional.const"),
+            ({"type": "array", "items": {"oneOf": [{}]}}, [], "schema.items.oneOf"),
+            ({"properties": {"optional": {"required": "q"}}}, {},
+             "schema.properties.optional.required"),
+            ({"items": {"type": "unknown"}}, [], "schema.items.type"),
+        )
+        for schema, value, path in cases:
+            with self.subTest(path=path):
+                errors = validate_output(schema, value)
+                self.assertTrue(any(path in error for error in errors))
+                self.assertTrue(all(error.startswith("schema") for error in errors))
+
+    def test_malformed_schema_shapes_are_rejected(self):
+        cases = (
+            None, True, False, [], "object",
+            {"type": None}, {"type": 1}, {"type": "unknown"}, {"type": "null"},
+            {"type": ["string", "integer"]},
+            {"enum": None}, {"enum": "OK"}, {"enum": []}, {"enum": ["OK", "OK"]},
+            {"enum": [1, 1.0]}, {"enum": [float("nan")]}, {"enum": [{1: "x"}]},
+            {"properties": []}, {"properties": None}, {"properties": {"q": None}},
+            {"properties": {"q": True}}, {"properties": {1: {}}},
+            {"required": None}, {"required": "q"}, {"required": [1]},
+            {"required": ["q", "q"]},
+            {"items": []}, {"items": None}, {"items": True},
+            {"additionalProperties": {}}, {"additionalProperties": 0},
+            {"additionalProperties": "false"},
+        )
+        for schema in cases:
+            with self.subTest(schema=schema):
+                errors = validate_output(schema, {})
+                self.assertTrue(errors)
+                self.assertTrue(all(error.startswith("schema") for error in errors))
+
+    def test_malformed_bounds_are_rejected(self):
+        for keyword in ("minimum", "maximum", "minLength", "maxLength", "minItems", "maxItems"):
+            invalid = (None, True, "1", float("inf"), float("nan"))
+            if keyword not in ("minimum", "maximum"):
+                invalid += (-1, 1.5)
+            for value in invalid:
+                with self.subTest(keyword=keyword, value=value):
+                    errors = validate_output({keyword: value}, {})
+                    self.assertTrue(any(f"schema.{keyword}" in error for error in errors))
+        for lower, upper in (
+            ("minimum", "maximum"), ("minLength", "maxLength"), ("minItems", "maxItems")
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                self.assertTrue(validate_output({lower: 2, upper: 1}, {}))
+
+    def test_enum_uses_json_equality_including_nested_booleans(self):
+        for choices, valid, invalid in (
+            ([1], 1.0, True), ([False], False, 0),
+            ([{"values": [1]}], {"values": [1.0]}, {"values": [True]}),
+        ):
+            with self.subTest(choices=choices):
+                self.assertEqual(validate_output({"enum": choices}, valid), [])
+                errors = validate_output({"enum": choices}, invalid)
+                self.assertTrue(errors)
+                self.assertIn("output 必须是", errors[0])
+        self.assertEqual(validate_output({"enum": [True, 1]}, True), [])
+        self.assertEqual(validate_output({"enum": [None]}, None), [])
+        schema = {"properties": {"q": {"enum": [1]}}}
+        self.assertTrue(validate_output(schema, {"q": True}))
+        self.assertTrue(validate_output({"items": {"enum": [1]}}, [True]))
+
+    def test_non_json_values_are_rejected(self):
+        circular = []
+        circular.append(circular)
+        for value in (
+            float("nan"), float("inf"), float("-inf"), {"n": float("nan")},
+            {1: "value"}, {"q": {1}}, (1, 2), circular,
+        ):
+            with self.subTest(value=value):
+                errors = validate_output({}, value)
+                self.assertTrue(errors)
+                self.assertTrue(errors[0].startswith("output"))
+
+    def test_schema_cycles_reject_but_shared_subschemas_are_allowed(self):
+        cyclic = {"type": "object", "properties": {}}
+        cyclic["properties"]["loop"] = cyclic
+        self.assertIn("循环引用", validate_output(cyclic, {})[0])
+        shared = {"properties": {"left": _ECHO_SCHEMA, "right": _ECHO_SCHEMA}}
+        self.assertEqual(validate_output(shared, {"left": {"q": "a"}, "right": {"q": "b"}}), [])
+
+    def test_argument_validation_keeps_its_permissive_legacy_behavior(self):
+        for schema, value in (
+            ({"const": {}}, {"q": "ok"}),
+            ({"properties": {"q": {"enum": [1]}}}, {"q": True}),
+            ({"properties": {"q": {"type": ["integer"]}}}, {"q": "ok"}),
+            ({"required": "q"}, {}),
+        ):
+            with self.subTest(schema=schema):
+                tool = FunctionTool(
+                    name="legacy", description="legacy", parameters=schema,
+                    handler=_registry().get("echo").run,
+                )
+                self.assertEqual(validate_arguments(tool.spec, value), [])
+                self.assertTrue(validate_output(schema, value))
 
 
 class RuntimeWiringTest(unittest.TestCase):

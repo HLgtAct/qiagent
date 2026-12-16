@@ -18,9 +18,14 @@ from ..core.llm import LLMProvider
 from ..core.models import (
     AgentDefinition,
     ChatMessage,
+    CLARIFICATION_SPEC,
     DispatchRequest,
+    EnvelopeStatus,
     Principal,
     SubAgentResult,
+    TaskAssessment,
+    TaskAttempt,
+    TaskLedger,
     ToolCall,
     Usage,
     UserRequest,
@@ -34,6 +39,8 @@ from ..core.tools import (
     Tool,
     ToolContext,
     ToolRegistry,
+    validate_arguments,
+    validate_output,
 )
 from ..core.ports import Tracer
 from ..harness import (
@@ -65,6 +72,12 @@ class DirectResponse:
     turns: int = 0
     background_runs: tuple[str, ...] = ()
     reference_audit: dict[str, Any] | None = None
+    status: EnvelopeStatus | None = "failed"
+    execution_status: str = "completed"
+    error_code: str | None = None
+    unmet_goals: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    attempts: tuple[TaskAttempt, ...] = ()
 
 
 class _MainToolExecutor:
@@ -81,6 +94,7 @@ class _MainToolExecutor:
         deadline: Deadline,
         agents: tuple[AgentDefinition, ...],
         main_tools: dict[str, Tool],
+        ledger: TaskLedger,
     ) -> None:
         self.orchestrator = orchestrator
         self.principal = principal
@@ -94,8 +108,7 @@ class _MainToolExecutor:
         }
         self.main_tools = main_tools
         self._lock = asyncio.Lock()
-        self._slots: dict[int, SubAgentResult] = {}
-        self._next_slot = 0
+        self.ledger = ledger
         self._turn = 0
         self._accepted: set[str] = set()
         self._total_dispatches = 0
@@ -105,6 +118,7 @@ class _MainToolExecutor:
             agent.dispatch_tool_spec() for agent in self.agents
         ]
         specs.extend(tool.spec for tool in self.main_tools.values())
+        specs.append(CLARIFICATION_SPEC)
         return specs
 
     def available_names(self) -> str:
@@ -114,23 +128,33 @@ class _MainToolExecutor:
         )
 
     def add_result(self, result: SubAgentResult) -> None:
-        slot = self._next_slot
-        self._next_slot += 1
-        self._slots[slot] = result
+        if result.error_code == "SIDE_EFFECT_UNCERTAIN":
+            self.ledger.uncertain_side_effect = True
+        for attempt in self.ledger.attempts:
+            if attempt.run_id == result.run_id and attempt.result is None:
+                attempt.result = result
+                return
 
     def ordered_results(self) -> tuple[SubAgentResult, ...]:
-        return tuple(self._slots[index] for index in sorted(self._slots))
+        return tuple(item.result for item in self.ledger.attempts if item.result is not None)
 
     def known_run_ids(self) -> set[str]:
-        return {
-            result.run_id
-            for result in self._slots.values()
-            if result.run_id
-        }
+        return {item.run_id for item in self.ledger.attempts if item.result is not None and item.run_id}
+
+    def pending_run_ids(self) -> list[str]:
+        return [item.run_id for item in self.ledger.attempts if item.run_id and item.result is None]
 
     async def execute(
         self, call: ToolCall, context: HarnessToolContext
     ) -> HarnessToolResult:
+        if any(item.name == CLARIFICATION_SPEC.name for item in context.turn_calls):
+            if call.name != CLARIFICATION_SPEC.name:
+                return HarnessToolResult(content="本轮需要补充信息，未执行其他工具。", terminate=True)
+            errors = validate_arguments(CLARIFICATION_SPEC, call.arguments)
+            if errors or not str(call.arguments.get("missing_info", "")).strip():
+                return HarnessToolResult(content="澄清参数不合法。", is_error=True)
+            self.ledger.missing_info = call.arguments["missing_info"].strip()
+            return HarnessToolResult(content=self.ledger.missing_info, terminate=True)
         agent = self.dispatch_by_name.get(call.name)
         if agent is not None:
             return await self._dispatch(agent, call, context)
@@ -145,168 +169,122 @@ class _MainToolExecutor:
         call: ToolCall,
         context: HarnessToolContext,
     ) -> HarnessToolResult:
-        task = DirectOrchestrator._text_argument(
-            call.arguments, "task_objective"
-        )
-        expected = DirectOrchestrator._text_argument(
-            call.arguments, "expected_output"
-        )
-        missing = [
-            name
-            for name, value in (
-                ("task_objective", task),
-                ("expected_output", expected),
-            )
-            if value is None
-        ]
-        if missing:
-            return HarnessToolResult(
-                content="派发参数不完整：" + ", ".join(missing),
-                is_error=True,
-            )
+        attempt = self.ledger.start(call.arguments, call.id, agent.name)
+        try:
+            return await self._dispatch_attempt(agent, call, context, attempt)
+        except asyncio.CancelledError:
+            if attempt.result is None:
+                self._fail_interrupted(attempt, agent)
+            raise
+        except Exception as exc:
+            if attempt.result is None:
+                uncertain = agent.acceptance_role == "writer"
+                if uncertain:
+                    self.ledger.uncertain_side_effect = True
+                attempt.result = SubAgentResult.failure(
+                    f"子任务派发异常：{type(exc).__name__}: {str(exc)[:200]}",
+                    "SIDE_EFFECT_UNCERTAIN" if uncertain else "DISPATCH_ERROR",
+                    agent=agent.name, trace_id=self.trace_id,
+                )
+            raise
 
+    def _fail_interrupted(self, attempt: TaskAttempt, agent: AgentDefinition) -> None:
+        uncertain = agent.acceptance_role == "writer"
+        if uncertain:
+            self.ledger.uncertain_side_effect = True
+        attempt.result = SubAgentResult.failure(
+            "子任务执行被中断，未取得确定结果。",
+            "SIDE_EFFECT_UNCERTAIN" if uncertain else "DISPATCH_INTERRUPTED",
+            child_status="interrupted", agent=agent.name, trace_id=self.trace_id,
+        )
+
+    async def _dispatch_attempt(
+        self,
+        agent: AgentDefinition,
+        call: ToolCall,
+        context: HarnessToolContext,
+        attempt: TaskAttempt,
+    ) -> HarnessToolResult:
+        def reject(code: str, message: str) -> HarnessToolResult:
+            attempt.result = SubAgentResult.failure(
+                message, code, agent=agent.name, trace_id=self.trace_id,
+                child_status="invalid_request",
+            )
+            return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
+
+        if attempt.result is not None:
+            return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
+        if agent.acceptance_role == "writer" and self.ledger.uncertain_side_effect:
+            return reject("SIDE_EFFECT_UNCERTAIN", "存在未确认的副作用，禁止启动新的写任务。")
+        errors = validate_arguments(agent.dispatch_tool_spec(), call.arguments)
+        task = DirectOrchestrator._text_argument(call.arguments, "task_objective")
+        expected = DirectOrchestrator._text_argument(call.arguments, "expected_output")
+        if errors or task is None or expected is None:
+            return reject("INVALID_REQUEST", "派发参数不完整或不合法：" + "；".join(errors))
         async with self._lock:
             accepted = self._accept_dispatch(call, context)
         if not accepted:
-            return HarnessToolResult(
-                content=(
-                    "超过单轮并行派发上限或本轮总派发上限，"
-                    "未执行该子 Agent。"
-                ),
-                is_error=True,
-            )
-
+            return reject("DISPATCH_LIMIT_EXCEEDED", "超过单轮并行派发上限或本轮总派发上限，未执行该子 Agent。")
         preflight = resolve_launch_contract(
-            agent=agent.name,
-            registry=self.orchestrator.registry,
-            tool_registry=self.orchestrator.tool_registry,
-            config=self.orchestrator.config,
-            principal=self.principal,
-            depth=0,
+            agent=agent.name, registry=self.orchestrator.registry,
+            tool_registry=self.orchestrator.tool_registry, config=self.orchestrator.config,
+            principal=self.principal, depth=0,
         )
         if not preflight.ok:
-            return HarnessToolResult(
-                content=f"[{preflight.code}] {preflight.message}",
-                is_error=True,
-            )
-
-        context_summary = (
-            DirectOrchestrator._text_argument(
-                call.arguments, "context_summary"
-            )
-            or ""
-        )
+            return reject(preflight.code, preflight.message)
+        context_summary = DirectOrchestrator._text_argument(call.arguments, "context_summary") or ""
         hydration_attributes: dict[str, Any] = {}
         if self.orchestrator.blackboard_hooks is not None:
             try:
-                hydrated, hydration_attributes = (
-                    await self.orchestrator.blackboard_hooks.hydrate_dispatch(
-                        {
-                            "task_objective": task or "",
-                            "expected_output": expected or "",
-                            "context_summary": context_summary,
-                        }
-                    )
+                hydrated, hydration_attributes = await self.orchestrator.blackboard_hooks.hydrate_dispatch(
+                    {"task_objective": task, "expected_output": expected, "context_summary": context_summary}
                 )
             except Exception as exc:
-                return HarnessToolResult(
-                    content=(
-                        f"黑板引用不可用：{type(exc).__name__}: "
-                        f"{str(exc)[:200]}"
-                    ),
-                    is_error=True,
-                )
-            task = value_as_text(hydrated.get("task_objective", task or ""))
-            expected = value_as_text(
-                hydrated.get("expected_output", expected or "")
-            )
-            context_summary = value_as_text(
-                hydrated.get("context_summary", context_summary)
-            )
-
-        await self.orchestrator.events.publish(
-            Event(
-                EventType.DISPATCH_PLANNED,
-                self.trace_id,
-                {
-                    "mode": "direct",
-                    "turn": context.turn,
-                    "agents": [agent.name],
-                },
-                span_id=context.span_id,
-            )
-        )
-
+                return reject("UNAVAILABLE_CONTEXT", f"黑板引用不可用：{type(exc).__name__}: {str(exc)[:200]}")
+            task = value_as_text(hydrated.get("task_objective", task))
+            expected = value_as_text(hydrated.get("expected_output", expected))
+            context_summary = value_as_text(hydrated.get("context_summary", context_summary))
+        await self.orchestrator.events.publish(Event(
+            EventType.DISPATCH_PLANNED, self.trace_id,
+            {"mode": "direct", "turn": context.turn, "agents": [agent.name], "goal_id": attempt.goal_id},
+            span_id=context.span_id,
+        ))
         child_deadline = self.deadline.child(reserve_sec=1.0)
-        timeout = min(
-            self.orchestrator.config.limits.child_timeout_sec,
-            child_deadline.remaining(),
-        )
+        timeout = min(self.orchestrator.config.limits.child_timeout_sec, child_deadline.remaining())
+        schema = self.ledger.goals[attempt.goal_id].output_schema
         if self.orchestrator.background and self.orchestrator.runs is not None:
             request = DispatchRequest(
-                agent=agent.name,
-                task_objective=task or "",
-                expected_output=expected or "",
-                context_summary=context_summary,
-                trace_id=self.trace_id,
-                parent_span_id=context.span_id,
-                depth=1,
-                model=agent.model,
-                context=agent.context,
-                timeout_sec=max(0.001, timeout),
-                parent_messages=self.parent_messages
-                if agent.context == "fork"
-                else (),
+                agent=agent.name, task_objective=task, expected_output=expected,
+                context_summary=context_summary, trace_id=self.trace_id,
+                parent_span_id=context.span_id, depth=1, model=agent.model,
+                context=agent.context, timeout_sec=max(0.001, timeout),
+                parent_messages=self.parent_messages if agent.context == "fork" else (),
+                output_schema=schema, goal_id=attempt.goal_id, required=attempt.required,
             )
             try:
                 handle = await self.orchestrator.runs.launch(
-                    request,
-                    principal=self.principal,
-                    session_id=self.session_id,
+                    request, principal=self.principal, session_id=self.session_id,
                 )
             except Exception as exc:
-                return HarnessToolResult(
-                    content=(
-                        f"后台启动失败：{type(exc).__name__}: "
-                        f"{str(exc)[:200]}"
-                    ),
-                    is_error=True,
-                )
+                return reject("BACKGROUND_LAUNCH_FAILED", f"后台启动失败：{type(exc).__name__}: {str(exc)[:200]}")
+            attempt.run_id = handle.run_id
             self.orchestrator._pending_handles[handle.run_id] = handle
             return HarnessToolResult(
-                content=json.dumps(
-                    {
-                        "status": "running",
-                        "run_id": handle.run_id,
-                        "agent": agent.name,
-                    },
-                    ensure_ascii=False,
-                ),
+                content=json.dumps({"status": "running", "run_id": handle.run_id, "agent": agent.name}, ensure_ascii=False),
                 attributes=hydration_attributes,
             )
-
-        tool_context = self._tool_context(context)
+        tool = SubAgentTool(agent, self.orchestrator.runner, self.orchestrator.config,
+                            self.orchestrator.events, self.orchestrator.tracer)
         async with self.orchestrator._semaphore:
-            tool = SubAgentTool(
-                agent,
-                self.orchestrator.runner,
-                self.orchestrator.config,
-                self.orchestrator.events,
-                self.orchestrator.tracer,
-            )
             result = await tool.dispatch(
-                task_objective=task or "",
-                expected_output=expected or "",
-                context_summary=context_summary,
-                context=tool_context,
-                deadline=child_deadline,
+                task_objective=task, expected_output=expected, context_summary=context_summary,
+                context=self._tool_context(context), deadline=child_deadline, output_schema=schema,
             )
-        self.add_result(result)
-        return HarnessToolResult(
-            content=result.to_json(),
-            is_error=result.is_failure,
-            attributes=hydration_attributes,
-        )
+        attempt.result = result
+        attempt.run_id = result.run_id
+        if result.error_code == "SIDE_EFFECT_UNCERTAIN":
+            self.ledger.uncertain_side_effect = True
+        return HarnessToolResult(content=result.to_json(), is_error=not result.is_complete, attributes=hydration_attributes)
 
     def _accept_dispatch(
         self, call: ToolCall, context: HarnessToolContext
@@ -344,10 +322,19 @@ class _MainToolExecutor:
         call: ToolCall,
         context: HarnessToolContext,
     ) -> HarnessToolResult:
+        if tool.mutation and self.ledger.uncertain_side_effect:
+            return HarnessToolResult(content="存在未确认副作用，禁止继续写入。", is_error=True)
         guard = self.orchestrator._authority_guard(tool)
         if guard is not None:
             return HarnessToolResult(content=guard, is_error=True)
-        outcome = await tool.run(call.arguments, self._tool_context(context))
+        try:
+            outcome = await tool.run(call.arguments, self._tool_context(context))
+        except (Exception, asyncio.CancelledError):
+            if tool.mutation:
+                self.ledger.uncertain_side_effect = True
+            raise
+        if getattr(outcome, "attributes", {}).get("tool.side_effect_uncertain"):
+            self.ledger.uncertain_side_effect = True
         return HarnessToolResult(
             content=outcome.content,
             is_error=outcome.is_error,
@@ -439,26 +426,28 @@ class DirectOrchestrator:
     async def handle(self, request: UserRequest) -> DirectResponse:
         trace_id = self.tracer.new_trace_id()
         started = time.monotonic()
+        ledger = TaskLedger(request.goals)
         try:
             return await asyncio.wait_for(
-                self._run(request, trace_id, started),
+                self._run(request, trace_id, started, ledger),
                 timeout=self.config.limits.orchestrator_timeout_sec,
             )
+        except asyncio.CancelledError:
+            await self.events.publish(Event(
+                EventType.RUN_FAILED, trace_id,
+                {"mode": "direct", "status": "failed", "execution_status": "cancelled", "error_code": "RUN_CANCELLED"},
+            ))
+            raise
         except asyncio.TimeoutError:
-            await self.events.publish(
-                Event(
-                    EventType.RUN_FAILED,
-                    trace_id,
-                    {"mode": "direct", "reason": "orchestrator_timeout"},
-                )
-            )
-            return DirectResponse(
-                text="本轮主 Agent 循环超时，已停止等待子 Agent 结果。",
-                trace_id=trace_id,
+            return await self._finish(
+                "本轮主 Agent 循环超时，已停止等待子 Agent 结果。",
+                trace_id, tuple(item.result for item in ledger.attempts if item.result is not None),
+                Usage(), 0, started, failed=True, ledger=ledger,
+                assessment=TaskAssessment("failed", "timed_out", "ORCHESTRATOR_TIMEOUT"),
             )
 
     async def _run(
-        self, request: UserRequest, trace_id: str, started: float
+        self, request: UserRequest, trace_id: str, started: float, ledger: TaskLedger
     ) -> DirectResponse:
         await self.events.publish(
             Event(
@@ -482,6 +471,7 @@ class DirectOrchestrator:
                 0,
                 started,
                 failed=True,
+                assessment=TaskAssessment("failed", error_code="DIRECT_AGENT_LIMIT_EXCEEDED"),
             )
 
         try:
@@ -495,6 +485,7 @@ class DirectOrchestrator:
                 0,
                 started,
                 failed=True,
+                assessment=TaskAssessment("failed", error_code="INVALID_TOOL_CONFIGURATION"),
             )
 
         if self.blackboard_hooks is not None:
@@ -505,7 +496,7 @@ class DirectOrchestrator:
         dispatch_names = {
             agent.dispatch_tool_name() for agent in authorized
         }
-        reserved = set(dispatch_names)
+        reserved = {*dispatch_names, CLARIFICATION_SPEC.name}
         if self.background and self.runs is not None:
             reserved.update({"bg_wait", "run_status"})
         collisions = set(base_tools).intersection(reserved)
@@ -518,6 +509,7 @@ class DirectOrchestrator:
                 0,
                 started,
                 failed=True,
+                assessment=TaskAssessment("failed", error_code="TOOL_NAME_COLLISION"),
             )
 
         history = [
@@ -527,8 +519,15 @@ class DirectOrchestrator:
             and message.content.strip()
             and not message.tool_calls
         ][-8:]
+        system_prompt = MAIN_AGENT_SYSTEM_PROMPT
+        if request.goals:
+            system_prompt += "\n\n已声明的任务验收约定（派发时必须使用对应 goal_id）：\n" + json.dumps(
+                [goal.to_dict() for goal in request.goals], ensure_ascii=False,
+            )
+        if request.output_schema is not None:
+            system_prompt += "\n最终回答必须是满足以下 Schema 的 JSON 对象：\n" + json.dumps(request.output_schema, ensure_ascii=False)
         messages = [
-            ChatMessage(role="system", content=MAIN_AGENT_SYSTEM_PROMPT),
+            ChatMessage(role="system", content=system_prompt),
             *history,
             ChatMessage(role="user", content=request.text),
         ]
@@ -543,6 +542,7 @@ class DirectOrchestrator:
             deadline=deadline,
             agents=authorized,
             main_tools=base_tools,
+            ledger=ledger,
         )
         executor.main_tools.update(self._background_tools(executor))
 
@@ -582,34 +582,46 @@ class DirectOrchestrator:
             tool_execution="parallel",
         )
         result = await harness.run(messages, trace_id=trace_id)
+        if self.runs is not None:
+            for attempt in ledger.attempts:
+                if attempt.run_id and attempt.result is None:
+                    state = self.runs.get(attempt.run_id)
+                    if state is not None and state.result is not None:
+                        attempt.result = state.result
+                        if state.result.error_code == "SIDE_EFFECT_UNCERTAIN":
+                            ledger.uncertain_side_effect = True
+                        self._pending_handles.pop(attempt.run_id, None)
         results = executor.ordered_results()
+        assessment = ledger.assess(allow_partial=request.allow_partial)
 
         if result.status == "completed":
-            text = (
-                result.final_message.content if result.final_message else ""
-            ).strip()
-            if not text:
+            text = (result.final_message.content if result.final_message else "").strip()
+            text = text or ledger.missing_info or ""
+            if not text and assessment.execution_status == "completed":
                 return await self._finish(
-                    "主 Agent 返回空回答，按失败处理。",
-                    trace_id,
-                    results,
-                    result.usage,
-                    result.turns,
-                    started,
-                    failed=True,
+                    "主 Agent 返回空回答，按失败处理。", trace_id, results,
+                    result.usage, result.turns, started, failed=True, ledger=ledger,
+                    assessment=replace(assessment, status="failed", error_code="EMPTY_RESPONSE"),
                 )
-            text = self._ensure_failures_visible(text, list(results))
+            if request.output_schema is not None and assessment.execution_status == "completed":
+                try:
+                    parsed = json.loads(text)
+                    errors = validate_output(request.output_schema, parsed)
+                    if not isinstance(parsed, dict):
+                        errors.append("结构化输出根节点必须是 JSON object。")
+                except (ValueError, TypeError):
+                    errors = ["最终回答不是合法 JSON。"]
+                if errors:
+                    assessment = replace(assessment, status="failed", error_code="STRUCTURED_OUTPUT_FAILED",
+                                         warnings=assessment.warnings + tuple(errors))
             self._record_dispatch_state(list(results))
             text, audit, failed = await self._audit_answer(text)
+            if failed:
+                assessment = replace(assessment, status="failed", error_code="REFERENCE_AUDIT_FAILED")
             return await self._finish(
-                text,
-                trace_id,
-                results,
-                result.usage,
-                result.turns,
-                started,
-                failed=failed,
-                reference_audit=audit,
+                text, trace_id, results, result.usage, result.turns, started,
+                reference_audit=audit, ledger=ledger, assessment=assessment,
+                preserve_text=request.output_schema is not None,
             )
 
         if result.status == "max_turns":
@@ -629,6 +641,13 @@ class DirectOrchestrator:
             result.turns,
             started,
             failed=True,
+            ledger=ledger,
+            assessment=replace(
+                assessment, status="failed",
+                execution_status="cancelled" if result.status == "stopped" else
+                "timed_out" if result.status == "timeout" else "completed",
+                error_code=result.stop_kind or result.status.upper(),
+            ),
         )
 
     def _background_tools(
@@ -640,7 +659,7 @@ class DirectOrchestrator:
         async def bg_wait(arguments, context):
             requested = arguments.get("run_ids")
             if requested is None:
-                run_ids = list(self._pending_handles)
+                run_ids = executor.pending_run_ids()
             elif isinstance(requested, str):
                 run_ids = [requested]
             elif isinstance(requested, (list, tuple)):
@@ -648,7 +667,9 @@ class DirectOrchestrator:
             else:
                 return "run_ids 必须是字符串数组。"
             run_ids = [
-                run_id for run_id in run_ids if run_id in self._pending_handles
+                run_id for run_id in run_ids
+                if (state := self.runs.get(run_id)) is not None
+                and state.session_id == executor.session_id and state.principal == executor.principal
             ]
             if not run_ids:
                 return "没有可等待的后台运行。"
@@ -665,8 +686,20 @@ class DirectOrchestrator:
             payload = []
             known = executor.known_run_ids()
             for state in states:
+                if not any(item.run_id == state.run_id for item in executor.ledger.attempts):
+                    request = state.request
+                    arguments = {
+                        "goal_id": request.goal_id or state.run_id,
+                        "task_objective": request.task_objective,
+                        "expected_output": request.expected_output,
+                        "required": request.required,
+                    }
+                    if request.output_schema is not None:
+                        arguments["output_schema"] = request.output_schema
+                    attempt = executor.ledger.start(arguments, state.run_id, state.agent)
+                    attempt.run_id = state.run_id
                 if state.result is not None and state.run_id not in known:
-                    executor.add_result(state.result)
+                    executor.add_result(replace(state.result, run_id=state.run_id))
                     known.add(state.run_id)
                 payload.append(
                     {
@@ -689,7 +722,8 @@ class DirectOrchestrator:
 
         async def run_status(arguments, context):
             return json.dumps(
-                [state.to_dict() for state in self.runs.list()],
+                [state.to_dict() for state in self.runs.list()
+                 if state.session_id == executor.session_id and state.principal == executor.principal],
                 ensure_ascii=False,
             )
 
@@ -778,9 +812,13 @@ class DirectOrchestrator:
             return text, None, False
         try:
             audit = await hooks.audit(text)
-        except Exception:
+        except Exception as exc:
             logger.exception("reference audit failed")
-            return text, None, False
+            return (
+                "【引用校验未完成】无法确认回答中的证据。\n\n" + text,
+                {"ok": False, "error": type(exc).__name__},
+                hooks.settings.fail_on_dangling_refs,
+            )
         report = audit.to_dict()
         if audit.ok:
             return text, report, False
@@ -803,7 +841,25 @@ class DirectOrchestrator:
         *,
         failed: bool = False,
         reference_audit: dict[str, Any] | None = None,
+        ledger: TaskLedger | None = None,
+        assessment: TaskAssessment | None = None,
+        preserve_text: bool = False,
     ) -> DirectResponse:
+        assessment = assessment or TaskAssessment("failed" if failed else "success")
+        if failed:
+            assessment = replace(assessment, status="failed")
+        if not preserve_text:
+            if assessment.status in ("failed", "partial_success"):
+                text = self._ensure_failures_visible(text, list(results))
+                note = f"【任务验收：{assessment.status}】{assessment.error_code or '验收未通过'}"
+                if assessment.unmet_goals:
+                    note += "；未满足目标：" + ", ".join(assessment.unmet_goals)
+                if not text.startswith("【未成功的子任务】"):
+                    text = note + "\n\n" + text
+            elif assessment.execution_status in ("running", "waiting"):
+                text = f"【任务尚未完成】{assessment.error_code}。\n\n" + text
+            elif assessment.warnings:
+                text = "【执行警告】\n" + "\n".join(assessment.warnings) + "\n\n" + text
         total = usage
         for result in results:
             total = total + (result.usage or Usage())
@@ -812,17 +868,24 @@ class DirectOrchestrator:
             turns=turns,
             duration_ms=int((time.monotonic() - started) * 1000),
         )
-        any_failure = any(not result.is_success for result in results)
+        event_type = EventType.RUN_COMPLETED
+        if assessment.status in ("failed", "partial_success"):
+            event_type = EventType.RUN_FAILED
+        elif assessment.execution_status in ("running", "waiting"):
+            event_type = EventType.RUN_SUSPENDED
         await self.events.publish(
             Event(
-                EventType.RUN_FAILED if failed or any_failure else EventType.RUN_COMPLETED,
+                event_type,
                 trace_id,
                 {
                     "mode": "direct",
+                    "status": assessment.status,
+                    "execution_status": assessment.execution_status,
+                    "error_code": assessment.error_code,
+                    "unmet_goals": list(assessment.unmet_goals),
+                    "warnings": list(assessment.warnings),
                     "agents": [result.agent for result in results],
-                    "failed": sum(
-                        1 for result in results if not result.is_success
-                    ),
+                    "failed": sum(1 for result in results if not result.is_complete),
                     "turns": turns,
                     "duration_ms": total.duration_ms,
                     "reference_audit": reference_audit,
@@ -835,8 +898,15 @@ class DirectOrchestrator:
             results=results,
             usage=total,
             turns=turns,
-            background_runs=tuple(sorted(self._pending_handles)),
+            background_runs=tuple(item.run_id for item in ledger.attempts if item.run_id and item.result is None)
+            if ledger is not None else (),
             reference_audit=reference_audit,
+            status=assessment.status,
+            execution_status=assessment.execution_status,
+            error_code=assessment.error_code,
+            unmet_goals=assessment.unmet_goals,
+            warnings=assessment.warnings,
+            attempts=tuple(replace(item) for item in ledger.attempts) if ledger is not None else (),
         )
 
     def _ensure_failures_visible(
@@ -845,8 +915,7 @@ class DirectOrchestrator:
         hidden = [
             result
             for result in results
-            if not result.is_success
-            and (result.agent or "") not in text
+            if not result.is_complete
         ]
         if not hidden:
             return text
