@@ -22,6 +22,11 @@ REF_PATTERN = re.compile(
 
 MAX_SUMMARY_CHARS = 600
 
+# Versions above this number are issued by the in-process fallback. A disjoint
+# range means a degraded-mode handle can never equal a Redis handle, and the
+# facade can route a pinned ref by its version alone.
+LOCAL_VERSION_BASE = 1_000_000_000
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
@@ -70,6 +75,9 @@ class Ref:
 
     def pinned(self, version: int) -> Ref:
         return Ref(slot=self.slot, version=version)
+
+    def is_local(self) -> bool:
+        return self.version is not None and self.version > LOCAL_VERSION_BASE
 
     @classmethod
     def parse(cls, raw: str) -> Ref:

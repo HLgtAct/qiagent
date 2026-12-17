@@ -59,10 +59,7 @@ async def main() -> None:
     redis = FakeRedis()
     objects = InMemoryObjectStore()
     primary = RedisBlackboard(redis, TRACE_ID, object_store=objects)
-    fallback = InMemoryBlackboard(f"{TRACE_ID}_memory")
-    facade = BlackboardFacade(
-        primary, fallback, policy=HealthPolicy(cooldown_s=0.0)
-    )
+    facade = BlackboardFacade(primary, policy=HealthPolicy(cooldown_s=0.0))
     handoff = BlackboardHandoff(facade)
     denoiser = ObservationDenoiser(facade)
 
@@ -197,12 +194,13 @@ async def main() -> None:
 
     section("10. Lua 原子收敛：只有一条协程能推进计划")
     plan = PlanStateMachine(redis, TRACE_ID)
+    required = {f"subtask_{index}" for index in range(1, 4)}
 
     async def finish(task_id: str) -> bool:
         await asyncio.sleep(0.01)
-        return await plan.complete(task_id, total_required=3)
+        return await plan.complete(task_id, required=required)
 
-    flags = await asyncio.gather(*(finish(f"subtask_{index}") for index in range(1, 4)))
+    flags = await asyncio.gather(*(finish(task_id) for task_id in sorted(required)))
     print("complete() 返回:", flags, "合计推进次数:", sum(flags))
 
     section("11. 分布式锁：SET NX PX + Lua 校验归属")
@@ -253,6 +251,8 @@ async def main() -> None:
         print("降级期间读不到 Redis 旧句柄（符合预期）:", exc)
     redis.reset_failures()
     print("恢复探测:", await facade.healthcheck(), "stats=", facade.stats.to_dict())
+    print("恢复后旧句柄可读:", bool(await facade.read(envelope.ref)))
+    print("恢复后降级句柄仍可读:", await facade.read(degraded_ref))
 
     section("14. HITL 暂停快照与回填")
     snapshots = InMemorySnapshotStore()
@@ -260,12 +260,12 @@ async def main() -> None:
     snapshot = await service.pause(facade)
     print("快照版本数:", len(snapshot.slots))
     restored = InMemoryBlackboard("trace_demo_resumed")
-    mapping = await service.resume(restored, snapshot)
-    print("回填版本数:", len(mapping))
+    print("回填版本数:", await service.resume(restored, snapshot))
     restored_best = await BestOfNPolicy(pass_score=85).finalize(
         restored, Slot("drafts", "answer")
     )
     print("回填后最高分版本:", restored_best.ref.handle, restored_best.score)
+    print("原句柄回填后仍指向同一内容:", await restored.read(envelope.ref) == evidence)
 
     section("15. 全链路轨迹导出")
     sink = MemoryTraceSink()

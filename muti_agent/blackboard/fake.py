@@ -1,9 +1,10 @@
 """An in-process Redis subset used for reading, demos and tests.
 
 It returns ``bytes`` from reads (like redis-py with ``decode_responses=False``),
-keeps TTLs lazily, and implements exactly the three Lua scripts the blackboard
-sends. Anything else raises ``NotImplementedError`` instead of pretending to be
-Redis.
+keeps TTLs lazily, and implements the blackboard's Lua scripts as equivalent
+Python. A script body runs without awaiting, so it is atomic with respect to
+other coroutines, matching Redis. Anything else raises ``NotImplementedError``
+instead of pretending to be Redis.
 """
 
 from __future__ import annotations
@@ -13,8 +14,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from muti_agent.blackboard.lua import (
+    BB_RESTORE,
+    BB_SET_SCORE,
+    BB_WRITE,
     LOCK_RELEASE,
     LOCK_RENEW,
+    META_VERSION_PLACEHOLDER,
     PLAN_STATE_COMPLETE,
 )
 
@@ -277,9 +282,17 @@ class FakeRedis:
         self._guard()
         self._record("EVAL")
         keys = [_to_text(value) for value in keys_and_args[:numkeys]]
-        argv = [_to_text(value) for value in keys_and_args[numkeys:]]
+        raw_args = list(keys_and_args[numkeys:])
+        # Write/restore carry binary zlib blobs; decode text only for the rest.
+        if script == BB_WRITE:
+            return self._bb_write(keys, raw_args)
+        if script == BB_RESTORE:
+            return self._bb_restore(keys, raw_args)
+        argv = [_to_text(value) for value in raw_args]
+        if script == BB_SET_SCORE:
+            return self._bb_set_score(keys, argv)
         if script == PLAN_STATE_COMPLETE:
-            return self._plan_state_complete(keys[0], argv[0], argv[1], int(argv[2]))
+            return self._plan_state_complete(keys[0], argv[0], int(argv[1]), argv[2:])
         if script == LOCK_RELEASE:
             return self._lock_release(keys[0], argv[0])
         if script == LOCK_RENEW:
@@ -289,14 +302,90 @@ class FakeRedis:
             "point the store at a real Redis for anything else"
         )
 
+    def _ttl_remaining(self, name: str) -> float | None:
+        self._purge(name)
+        deadline = self._expires.get(name)
+        return None if deadline is None else deadline - self._now()
+
+    def _expire_all(self, names: Sequence[str], ttl: float) -> None:
+        for name in names:
+            if self._exists(name):
+                self._set_deadline(name, ttl)
+
+    def _extend_index(self, index: str, ttl: float) -> None:
+        remaining = self._ttl_remaining(index)
+        if remaining is None or remaining < ttl:
+            self._set_deadline(index, ttl)
+
+    def _bb_write(self, keys: list[str], args: list[Any]) -> int:
+        seq, data, rank, index = keys
+        for name in keys:
+            self._purge(name)
+        blob, meta = _to_bytes(args[0]), _to_bytes(args[1])
+        ttl, member = float(_to_text(args[2])), _to_text(args[3])
+        updated_at, score = float(_to_text(args[4])), _to_text(args[5])
+        version = int(self._strings.get(seq, b"0")) + 1
+        self._strings[seq] = str(version).encode("utf-8")
+        stored_meta = (
+            b'{"version":' + str(version).encode("utf-8")
+            + meta[len(META_VERSION_PLACEHOLDER) - 1:]
+        )
+        hash_ = self._hashes.setdefault(data, {})
+        hash_[f"v{version}"] = blob
+        hash_[f"m{version}"] = stored_meta
+        if score:
+            self._zsets.setdefault(rank, {})[f"v{version:010d}"] = float(score)
+        self._zsets.setdefault(index, {})[member] = updated_at
+        self._expire_all((seq, data, rank), ttl)
+        self._extend_index(index, ttl)
+        return version
+
+    def _bb_set_score(self, keys: list[str], argv: list[str]) -> int:
+        data, rank = keys
+        field, member, score = argv
+        self._purge(data)
+        self._purge(rank)
+        if field not in self._hashes.get(data, {}):
+            return 0
+        self._zsets.setdefault(rank, {})[member] = float(score)
+        remaining = self._ttl_remaining(data)
+        if remaining is not None and remaining > 0:
+            self._set_deadline(rank, remaining)
+        return 1
+
+    def _bb_restore(self, keys: list[str], args: list[Any]) -> int:
+        seq, data, rank, index = keys
+        for name in keys:
+            self._purge(name)
+        version = int(_to_text(args[0]))
+        field = f"v{version}"
+        if field in self._hashes.get(data, {}):
+            return 0
+        blob, meta = _to_bytes(args[1]), _to_bytes(args[2])
+        ttl, member = float(_to_text(args[3])), _to_text(args[4])
+        updated_at, score = float(_to_text(args[5])), _to_text(args[6])
+        hash_ = self._hashes.setdefault(data, {})
+        hash_[field] = blob
+        hash_[f"m{version}"] = meta
+        if version > int(self._strings.get(seq, b"0")):
+            self._strings[seq] = str(version).encode("utf-8")
+        if score:
+            self._zsets.setdefault(rank, {})[f"v{version:010d}"] = float(score)
+        index_set = self._zsets.setdefault(index, {})
+        if index_set.get(member, float("-inf")) < updated_at:
+            index_set[member] = updated_at
+        self._expire_all((seq, data, rank), ttl)
+        self._extend_index(index, ttl)
+        return 1
+
     def _plan_state_complete(
-        self, key: str, task_id: str, status: str, required: int
+        self, key: str, task_id: str, ttl: int, required: Sequence[str]
     ) -> int:
         self._purge(key)
         state = self._hashes.setdefault(key, {})
-        state[task_id] = status.encode("utf-8")
-        completed = sum(1 for value in state.values() if value == b"COMPLETED")
-        if completed < required:
+        state[task_id] = b"COMPLETED"
+        self._set_deadline(key, float(ttl))
+        if any(state.get(item) != b"COMPLETED" for item in required):
             return 0
         if "__finalized__" not in state:
             state["__finalized__"] = b"1"

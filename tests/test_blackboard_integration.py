@@ -424,8 +424,7 @@ class DegradedBlackboardTest(unittest.IsolatedAsyncioTestCase):
     async def test_facade_degrades_and_still_denoises(self):
         redis = FakeRedis()
         primary = RedisBlackboard(redis, "trace-degraded")
-        fallback = InMemoryBlackboard("fallback")
-        facade = BlackboardFacade(primary, fallback)
+        facade = BlackboardFacade(primary)
         redis.inject_failure("redis down")
 
         hooks = BlackboardHooks(

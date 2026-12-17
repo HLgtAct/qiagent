@@ -11,8 +11,10 @@ from muti_agent.blackboard.errors import BlackboardError
 from muti_agent.blackboard.models import Slot
 
 
-def object_key(trace_id: str, slot: Slot, version: int) -> str:
-    return f"blackboard/{trace_id}/{slot.ns}/{slot.key}/v{version}.json"
+def object_key(trace_id: str, slot: Slot, token: str) -> str:
+    # The version is allocated inside the write script, after the upload, so
+    # the object is named by a random token rather than by version.
+    return f"blackboard/{trace_id}/{slot.ns}/{slot.key}/{token}.json"
 
 
 class InMemoryObjectStore:

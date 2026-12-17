@@ -6,6 +6,7 @@ import asyncio
 import random
 import time
 import uuid
+from collections.abc import Collection
 
 from muti_agent.blackboard.codec import as_text
 from muti_agent.blackboard.errors import LockNotHeldError
@@ -18,7 +19,6 @@ from muti_agent.blackboard.lua import (
 from muti_agent.blackboard.models import Slot
 from muti_agent.blackboard.ports import RedisLike
 
-COMPLETED = "COMPLETED"
 FINALIZED_FIELD = "__finalized__"
 
 
@@ -27,7 +27,9 @@ class PlanStateMachine:
 
     ``complete`` runs the ``PLAN_STATE_COMPLETE`` script. It returns True only to
     the coroutine that flips ``__finalized__``, so a fan-in of N children cannot
-    schedule the synthesis step N times.
+    schedule the synthesis step N times. Convergence is judged against the
+    explicit set of required task ids, so a retried or unplanned task cannot
+    stand in for a required one.
     """
 
     def __init__(
@@ -46,19 +48,21 @@ class PlanStateMachine:
         await self._redis.hset(self.key, mapping={task_id: status})
         await self._redis.expire(self.key, self._ttl_s)
 
-    async def complete(self, task_id: str, *, total_required: int) -> bool:
+    async def complete(self, task_id: str, *, required: Collection[str]) -> bool:
         _validate_task_id(task_id)
-        if total_required < 1:
-            raise ValueError("total_required must be >= 1")
+        required_ids = sorted(set(required))
+        if not required_ids:
+            raise ValueError("required must name at least one task")
+        for required_id in required_ids:
+            _validate_task_id(required_id)
         result = await self._redis.eval(
             PLAN_STATE_COMPLETE,
             1,
             self.key,
             task_id,
-            COMPLETED,
-            str(total_required),
+            str(self._ttl_s),
+            *required_ids,
         )
-        await self._redis.expire(self.key, self._ttl_s)
         return bool(result)
 
     async def is_finalized(self) -> bool:

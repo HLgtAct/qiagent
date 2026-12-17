@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -23,6 +24,12 @@ from muti_agent.blackboard.errors import (
     PayloadTooLargeError,
 )
 from muti_agent.blackboard.keys import BlackboardKeys
+from muti_agent.blackboard.lua import (
+    BB_RESTORE,
+    BB_SET_SCORE,
+    BB_WRITE,
+    META_VERSION_PLACEHOLDER,
+)
 from muti_agent.blackboard.models import (
     RankedRef,
     Ref,
@@ -40,19 +47,34 @@ DEFAULT_TTL_S = 3600
 MAX_INLINE_BYTES = 512 * 1024
 
 
+def rank_member(version: int) -> str:
+    # ZSet ties break on member bytes; unpadded "v9" would outrank "v10".
+    return f"v{version:010d}"
+
+
+def _score_arg(score: float | None) -> str:
+    return "" if score is None else repr(float(score))
+
+
 class RedisBlackboard:
     """One blackboard per trace.
 
     Layout per slot (all keys share the ``{trace_id}`` hash tag):
 
-    * ``seq``:   String, ``INCR`` gives every writer a unique version number.
+    * ``seq``:   String, the latest committed version of the slot.
     * ``data``:  Hash, ``vN`` holds the compressed payload (or an object-store
                  pointer when spilled), ``mN`` holds the small uncompressed
                  metadata. Two field families keep metadata readable without
                  decompressing the payload.
-    * ``rank``:  ZSet, ``vN -> critic score``; ``ZREVRANGE 0 0`` is best-of-N.
+    * ``rank``:  ZSet, ``v0000000N -> critic score``; ``ZREVRANGE 0 0`` is
+                 best-of-N, and equal scores resolve to the newer version.
     * ``lock``:  String, ``SET NX PX`` owner token for read-modify-write paths.
-    * ``index``: Set, every slot touched by this trace, used for audit/export.
+    * ``index``: ZSet, ``slot -> last write time``, so "most recent N slots" is
+                 one ``ZREVRANGE`` instead of a scan.
+
+    ``seq`` and ``data`` are only ever mutated together inside a Lua script
+    (``BB_WRITE`` / ``BB_RESTORE``): a reader that sees ``seq == N`` can rely on
+    ``vN`` existing.
     """
 
     def __init__(
@@ -84,26 +106,105 @@ class RedisBlackboard:
         ttl_s: int | None = None,
     ) -> Ref:
         ttl = self.ttl_s if ttl_s is None else ttl_s
+        blob, meta = await self._encode(
+            slot,
+            value,
+            summary=summary,
+            source=source,
+            kind=kind,
+            created_at=time.time(),
+        )
+        meta_bytes = meta.to_bytes()
+        if not meta_bytes.startswith(META_VERSION_PLACEHOLDER):
+            raise BlackboardError("metadata must start with the version field")
+        version = await self._redis.eval(
+            BB_WRITE,
+            4,
+            *self._slot_script_keys(slot),
+            blob,
+            meta_bytes,
+            str(ttl),
+            slot.member,
+            repr(meta.created_at),
+            _score_arg(score),
+        )
+        return Ref(slot=slot, version=int(version))
+
+    async def restore(
+        self,
+        slot: Slot,
+        version: int,
+        value: Any,
+        *,
+        meta: VersionMeta,
+        score: float | None = None,
+        ttl_s: int | None = None,
+    ) -> bool:
+        """Write an archived version back under its original number.
+
+        Returns False when that version already exists (restore is idempotent).
+        """
+
+        if version < 1:
+            raise ValueError("version must be >= 1")
+        ttl = self.ttl_s if ttl_s is None else ttl_s
+        blob, stored_meta = await self._encode(
+            slot,
+            value,
+            summary=meta.summary,
+            source=meta.source,
+            kind=meta.kind,
+            created_at=meta.created_at,
+            version=version,
+        )
+        restored = await self._redis.eval(
+            BB_RESTORE,
+            4,
+            *self._slot_script_keys(slot),
+            str(version),
+            blob,
+            stored_meta.to_bytes(),
+            str(ttl),
+            slot.member,
+            repr(stored_meta.created_at),
+            _score_arg(score),
+        )
+        return bool(restored)
+
+    def _slot_script_keys(self, slot: Slot) -> tuple[str, str, str, str]:
+        return (
+            self.keys.seq(slot),
+            self.keys.data(slot),
+            self.keys.rank(slot),
+            self.keys.index,
+        )
+
+    async def _encode(
+        self,
+        slot: Slot,
+        value: Any,
+        *,
+        summary: str,
+        source: str,
+        kind: str,
+        created_at: float,
+        version: int = 0,
+    ) -> tuple[bytes, VersionMeta]:
         raw_bytes = json_bytes(value)  # also validates JSON serializability
         payload_blob = encode_bytes(raw_bytes)
         # The guard is on compressed size: a 5 MB text that compresses to 300 KB
         # fits Redis fine, while an incompressible 600 KB blob must spill.
         oversized = len(payload_blob) > self.max_inline_bytes
-        if oversized and self.object_store is None:
-            raise PayloadTooLargeError(
-                f"compressed payload for {slot.member} is {len(payload_blob)} bytes "
-                f"(limit {self.max_inline_bytes}); configure an ObjectStore"
-            )
-
-        version = int(await self._redis.incr(self.keys.seq(slot)))
         storage = "redis"
         object_url: str | None = None
         if oversized:
-            object_store = self.object_store
-            if object_store is None:  # unreachable: checked above
-                raise PayloadTooLargeError(f"no ObjectStore for {slot.member}")
-            object_url = await object_store.put(
-                object_key(self.trace_id, slot, version),
+            if self.object_store is None:
+                raise PayloadTooLargeError(
+                    f"compressed payload for {slot.member} is {len(payload_blob)} bytes "
+                    f"(limit {self.max_inline_bytes}); configure an ObjectStore"
+                )
+            object_url = await self.object_store.put(
+                object_key(self.trace_id, slot, uuid.uuid4().hex),
                 raw_bytes,
             )
             storage = "object"
@@ -122,33 +223,14 @@ class RedisBlackboard:
             summary=normalize_summary(summary, value),
             source=source,
             kind=kind,
-            created_at=time.time(),
+            created_at=created_at,
             size_bytes=len(raw_bytes),
             compressed_bytes=len(payload_blob),
             storage=storage,
             object_url=object_url,
             preview=preview(value) if storage == "object" else None,
         )
-
-        data_key = self.keys.data(slot)
-        pipe = self._redis.pipeline(transaction=True)
-        pipe.hset(
-            data_key,
-            mapping={f"v{version}": blob, f"m{version}": meta.to_bytes()},
-        )
-        if score is not None:
-            pipe.zadd(self.keys.rank(slot), {f"v{version}": float(score)})
-        # Refresh the rank TTL even without a score so ranking cannot silently
-        # expire before the payload it ranks.
-        pipe.expire(self.keys.rank(slot), ttl)
-        pipe.sadd(self.keys.index, slot.member)
-        # seq and data share one TTL and are refreshed together; if seq expired
-        # while data survived, the next INCR would restart at 1 and overwrite v1.
-        pipe.expire(data_key, ttl)
-        pipe.expire(self.keys.seq(slot), ttl)
-        pipe.expire(self.keys.index, ttl)
-        await pipe.execute()
-        return Ref(slot=slot, version=version)
+        return blob, meta
 
     # -- reads ---------------------------------------------------------
     async def _resolve_version(self, ref: Ref) -> int:
@@ -254,12 +336,23 @@ class RedisBlackboard:
     # -- ranking -------------------------------------------------------
     async def set_score(self, ref: Ref, score: float) -> None:
         version = await self._resolve_version(ref)
-        await self._redis.zadd(self.keys.rank(ref.slot), {f"v{version}": float(score)})
-        await self._redis.expire(self.keys.rank(ref.slot), self.ttl_s)
+        ranked = await self._redis.eval(
+            BB_SET_SCORE,
+            2,
+            self.keys.data(ref.slot),
+            self.keys.rank(ref.slot),
+            f"v{version}",
+            rank_member(version),
+            repr(float(score)),
+        )
+        if not ranked:
+            raise MissingRefError(f"bb://{ref.slot.member}@v{version}")
 
     async def get_score(self, ref: Ref) -> float | None:
         version = await self._resolve_version(ref)
-        score = await self._redis.zscore(self.keys.rank(ref.slot), f"v{version}")
+        score = await self._redis.zscore(
+            self.keys.rank(ref.slot), rank_member(version)
+        )
         return None if score is None else float(score)
 
     async def best_version(self, slot: Slot) -> RankedRef | None:
@@ -276,13 +369,17 @@ class RedisBlackboard:
 
     # -- inventory -----------------------------------------------------
     async def list_slots(self) -> list[Slot]:
-        members = await self._redis.smembers(self.keys.index)
+        members = await self._redis.zrevrange(self.keys.index, 0, -1)
         return sorted(Slot.parse_member(as_text(member)) for member in members)
 
     async def latest_summaries(self, *, limit: int | None = None) -> list[SlotSummary]:
-        slots = await self.list_slots()
-        if limit is not None:
-            slots = slots[: max(limit, 0)]
+        # Truncate on recency, not on slot name: the master must see the N most
+        # recently touched slots, which a name-sorted cut does not guarantee.
+        end = -1 if limit is None else limit - 1
+        if limit is not None and limit <= 0:
+            return []
+        members = await self._redis.zrevrange(self.keys.index, 0, end)
+        slots = [Slot.parse_member(as_text(member)) for member in members]
         if not slots:
             return []
 

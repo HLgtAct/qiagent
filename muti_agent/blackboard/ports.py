@@ -152,6 +152,17 @@ class Blackboard(Protocol):
         ttl_s: int | None = None,
     ) -> Ref: ...
 
+    async def restore(
+        self,
+        slot: Slot,
+        version: int,
+        value: Any,
+        *,
+        meta: VersionMeta,
+        score: float | None = None,
+        ttl_s: int | None = None,
+    ) -> bool: ...
+
     async def read(self, ref: Ref) -> Any: ...
 
     async def read_many(self, refs: Sequence[Ref]) -> list[ResolvedEntry]: ...

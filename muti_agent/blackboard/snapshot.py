@@ -2,9 +2,10 @@
 
 Sliding TTLs are wrong for workflows that park on human approval. Before the run
 suspends, ``pause`` copies every live version (payload, metadata, critic score)
-out of Redis; ``resume`` replays them into a fresh blackboard. Versions are
-re-numbered on resume because the in-memory sequence is gone; order, summaries
-and scores are preserved, so the Best-of-N downgrade still works.
+out of Redis; ``resume`` replays them into a fresh blackboard under their
+original version numbers. Handles already quoted in the conversation, such as
+``bb://drafts/answer@v3``, therefore keep resolving to the same bytes; a
+re-numbering resume would silently point them at a different version.
 """
 
 from __future__ import annotations
@@ -118,22 +119,21 @@ class SnapshotService:
         await self._store.save(snapshot)
         return snapshot
 
-    async def resume(
-        self, blackboard: Blackboard, snapshot: TraceSnapshot
-    ) -> dict[str, str]:
-        mapping: dict[str, str] = {}
-        # Ascending version order keeps the rewritten sequence in the same order
-        # as the original, so "latest" and "best" still agree after warm-up.
-        for item in sorted(
-            snapshot.slots, key=lambda entry: (entry.slot.member, entry.version)
-        ):
-            ref = await blackboard.write(
+    async def resume(self, blackboard: Blackboard, snapshot: TraceSnapshot) -> int:
+        """Replay every archived version; returns how many were written.
+
+        Idempotent: versions that already exist are skipped, so a resume that
+        failed halfway can simply be retried.
+        """
+
+        restored = 0
+        for item in snapshot.slots:
+            if await blackboard.restore(
                 item.slot,
+                item.version,
                 item.value,
-                summary=item.meta.summary,
-                source=item.meta.source,
-                kind=item.meta.kind,
+                meta=item.meta,
                 score=item.score,
-            )
-            mapping[f"bb://{item.slot.member}@v{item.version}"] = ref.handle
-        return mapping
+            ):
+                restored += 1
+        return restored

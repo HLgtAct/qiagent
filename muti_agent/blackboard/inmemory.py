@@ -31,8 +31,11 @@ from muti_agent.blackboard.models import (
 
 
 class InMemoryBlackboard:
-    def __init__(self, trace_id: str = "memory") -> None:
+    def __init__(self, trace_id: str = "memory", *, version_base: int = 0) -> None:
+        if version_base < 0:
+            raise ValueError("version_base must be >= 0")
         self.trace_id = trace_id
+        self.version_base = version_base
         self._entries: dict[Slot, dict[int, tuple[VersionMeta, Any]]] = {}
         self._scores: dict[Slot, dict[int, float]] = {}
         self._seq: dict[Slot, int] = {}
@@ -48,8 +51,43 @@ class InMemoryBlackboard:
         score: float | None = None,
         ttl_s: int | None = None,
     ) -> Ref:
-        version = self._seq.get(slot, 0) + 1
+        version = self._seq.get(slot, self.version_base) + 1
         self._seq[slot] = version
+        self._store(slot, version, value, summary=summary, source=source, kind=kind,
+                    created_at=time.time(), score=score)
+        return Ref(slot=slot, version=version)
+
+    async def restore(
+        self,
+        slot: Slot,
+        version: int,
+        value: Any,
+        *,
+        meta: VersionMeta,
+        score: float | None = None,
+        ttl_s: int | None = None,
+    ) -> bool:
+        if version < 1:
+            raise ValueError("version must be >= 1")
+        if version in self._entries.get(slot, {}):
+            return False
+        self._store(slot, version, value, summary=meta.summary, source=meta.source,
+                    kind=meta.kind, created_at=meta.created_at, score=score)
+        self._seq[slot] = max(self._seq.get(slot, 0), version)
+        return True
+
+    def _store(
+        self,
+        slot: Slot,
+        version: int,
+        value: Any,
+        *,
+        summary: str,
+        source: str,
+        kind: str,
+        created_at: float,
+        score: float | None,
+    ) -> None:
         # Round-trip through JSON so callers cannot mutate stored state and the
         # in-memory backend enforces the same serialization contract as Redis.
         normalized = json_loads(json_bytes(value))
@@ -59,7 +97,7 @@ class InMemoryBlackboard:
             summary=normalize_summary(summary, normalized),
             source=source,
             kind=kind,
-            created_at=time.time(),
+            created_at=created_at,
             size_bytes=len(raw_bytes),
             compressed_bytes=len(encode_bytes(raw_bytes)),
             storage="memory",
@@ -67,7 +105,6 @@ class InMemoryBlackboard:
         self._entries.setdefault(slot, {})[version] = (meta, normalized)
         if score is not None:
             self._scores.setdefault(slot, {})[version] = float(score)
-        return Ref(slot=slot, version=version)
 
     def _resolve_version(self, ref: Ref) -> int:
         if ref.version is not None:
@@ -111,6 +148,8 @@ class InMemoryBlackboard:
 
     async def set_score(self, ref: Ref, score: float) -> None:
         version = self._resolve_version(ref)
+        if version not in self._entries.get(ref.slot, {}):
+            raise MissingRefError(f"bb://{ref.slot.member}@v{version}")
         self._scores.setdefault(ref.slot, {})[version] = float(score)
 
     async def get_score(self, ref: Ref) -> float | None:
@@ -121,11 +160,9 @@ class InMemoryBlackboard:
         scores = self._scores.get(slot, {})
         if not scores:
             return None
-        # Match Redis ZREVRANGE tie-break: score desc, then member lexicographic
-        # desc (so "v9" beats "v10" on equal scores, exactly like the primary).
-        version, score = max(
-            scores.items(), key=lambda item: (item[1], f"v{item[0]}")
-        )
+        # Same tie-break as the Redis rank ZSet: equal scores go to the newer
+        # version.
+        version, score = max(scores.items(), key=lambda item: (item[1], item[0]))
         return RankedRef(ref=Ref(slot=slot, version=version), score=score)
 
     async def list_slots(self) -> list[Slot]:

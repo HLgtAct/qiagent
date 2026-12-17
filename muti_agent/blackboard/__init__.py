@@ -50,6 +50,7 @@ from muti_agent.blackboard.hooks import (
 from muti_agent.blackboard.inmemory import InMemoryBlackboard
 from muti_agent.blackboard.keys import BlackboardKeys
 from muti_agent.blackboard.models import (
+    LOCAL_VERSION_BASE,
     RankedRef,
     Ref,
     Slot,
@@ -103,6 +104,7 @@ __all__ = [
     "InMemoryObjectStore",
     "InMemorySnapshotStore",
     "InvalidRefError",
+    "LOCAL_VERSION_BASE",
     "LockNotHeldError",
     "MemoryTraceSink",
     "MissingRefError",
