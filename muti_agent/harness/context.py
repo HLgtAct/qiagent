@@ -38,12 +38,26 @@ from agent_memory.ledger import (
     replay,
 )
 from agent_memory.provider import Provider, estimate_tokens
+from agent_memory.recall import format_hits, recall
 from agent_memory.session import SessionStore
 
 from ..core.models import ChatMessage
 from .loop import HarnessHooks, TurnPatch, TurnSnapshot
+from .tools import FunctionToolExecutor, HarnessToolContext
 
 logger = logging.getLogger(__name__)
+
+RECALL_TOOL_NAME = "session_recall"
+RECALL_TOOL_PARAMETERS: Mapping[str, Any] = {
+    "type": "object",
+    "properties": {
+        "query": {"type": "string"},
+        "entry_type": {"type": "string"},
+        "path": {"type": "string"},
+        "top_k": {"type": "integer"},
+    },
+    "required": ["query"],
+}
 
 
 @dataclass(frozen=True)
@@ -86,6 +100,26 @@ class CompactionPolicy:
 
     def as_hooks(self) -> HarnessHooks:
         return HarnessHooks(prepare_next_turn=self.prepare_next_turn)
+
+    def register_recall_tool(self, executor: FunctionToolExecutor) -> None:
+        """microcompact 占位符会指向 session_recall，启用压缩时应一并注册。"""
+
+        def handler(args: Mapping[str, Any], _: HarnessToolContext) -> str:
+            hits = recall(
+                self.store.branch(),
+                str(args.get("query", "")),
+                args.get("entry_type"),
+                args.get("path"),
+                int(args.get("top_k") or 5),
+            )
+            return format_hits(hits)
+
+        executor.register(
+            name=RECALL_TOOL_NAME,
+            description="检索本会话被压缩或清理掉的原文，返回带 entry id 的命中",
+            parameters=RECALL_TOOL_PARAMETERS,
+            handler=handler,
+        )
 
     def export_state(self) -> dict[str, Any]:
         """Cursor persisted in a turn checkpoint so resume does not re-sync."""

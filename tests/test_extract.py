@@ -32,7 +32,9 @@ class ToolExtractionTest(unittest.TestCase):
             "bash", {"command": "pytest -q"}, ToolResult("1 failed", exit_code=1), "e9", ts=1.0
         )
         keys = {r.key: r.value for r in records}
-        self.assertEqual(keys["test:unit.status"], "fail")
+        status = [r for r in records if r.key.startswith("test:")]
+        self.assertEqual([r.value for r in status], ["fail"])
+        self.assertTrue(status[0].key.endswith(".status"))
         self.assertEqual(keys["cmd:failed"], "pytest -q")
         self.assertEqual(len([r for r in records if r.key.endswith(".exit")]), 1)
 
@@ -41,14 +43,29 @@ class ToolExtractionTest(unittest.TestCase):
             "bash", {"command": "npm test"}, ToolResult("ok", exit_code=0), "e9", ts=1.0
         )
         keys = {r.key: r.value for r in records}
-        self.assertEqual(keys["test:unit.status"], "pass")
+        self.assertEqual([r.value for r in records if r.key.startswith("test:")], ["pass"])
         self.assertNotIn("cmd:failed", keys)
+
+    def test_subset_pass_does_not_override_full_suite_failure(self):
+        view = replay([])
+        full = extract_from_tool_result(
+            "bash", {"command": "pytest"}, ToolResult("3 failed", exit_code=1), "e1", ts=1.0
+        )
+        subset = extract_from_tool_result(
+            "bash", {"command": "pytest tests/test_a.py"}, ToolResult("ok", exit_code=0), "e2", ts=2.0
+        )
+        for record in full + subset:
+            apply_record(view, record)
+        statuses = sorted(
+            record.value for key, record in view.active.items() if key.startswith("test:")
+        )
+        self.assertEqual(statuses, ["fail", "pass"])
 
     def test_non_test_command_has_no_test_status(self):
         records = extract_from_tool_result(
             "bash", {"command": "ls -la"}, ToolResult("x", exit_code=0), "e9", ts=1.0
         )
-        self.assertNotIn("test:unit.status", {r.key for r in records})
+        self.assertFalse(any(r.key.startswith("test:") for r in records))
 
     def test_bash_without_exit_code_yields_nothing(self):
         records = extract_from_tool_result(

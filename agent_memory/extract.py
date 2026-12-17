@@ -154,8 +154,9 @@ def extract_from_tool_result(
             if result.exit_code != 0:
                 out.append(_record(entry_id, "cmd:failed", command, "tool", ts))
             if _is_test_command(command, test_patterns):
+                # 按命令分 key：全量失败后跑子集通过，不能把全量状态覆盖成 pass。
                 status = "pass" if result.exit_code == 0 else "fail"
-                out.append(_record(entry_id, "test:unit.status", status, "tool", ts))
+                out.append(_record(entry_id, f"test:{digest}.status", status, "tool", ts))
     return out
 
 

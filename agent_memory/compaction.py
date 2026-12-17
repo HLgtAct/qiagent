@@ -13,6 +13,7 @@ from .validate import validate_claim
 NARRATIVE_PROMPT = (
     "你是会话压缩器，只输出叙事摘要。\n"
     "固定小节：## Goal / ## Progress / ## Next Steps / ## Key Decisions。\n"
+    "如果给了 <previous_summary>，在它的基础上合并更新：仍然有效的目标与决策必须保留，已完成的移入 Progress。\n"
     "不要复述文件清单、测试状态、命令退出码——这些由事实账本提供。\n"
     "不得与下方 <ledger> 中的事实矛盾；不确定的一律写 (unknown)。\n"
     "不要续写对话，不要输出工具调用。\n"
@@ -201,11 +202,30 @@ def _complete_with_retry(provider: Provider, messages: list[dict], max_tokens: i
     raise CompactionError(f"provider 调用失败: {last_error}")
 
 
-def _narrative_messages(serialized: str, view: LedgerView) -> list[dict]:
+def _narrative_messages(
+    serialized: str, view: LedgerView, previous: str = ""
+) -> list[dict]:
+    body = "以下是待压缩的会话片段：\n" + serialized
+    if previous:
+        body = f"<previous_summary>\n{previous}\n</previous_summary>\n\n" + body
     return [
         {"role": "system", "content": NARRATIVE_PROMPT + "\n" + serialize_active(view)},
-        {"role": "user", "content": "以下是待压缩的会话片段：\n" + serialized},
+        {"role": "user", "content": body},
     ]
+
+
+def _previous_narrative(store: SessionStore) -> str:
+    # 只取叙事部分；账本每次按当前 view 重新序列化，旧 <ledger> 带进去会和新账本冲突。
+    last = None
+    for entry in store.branch():
+        if entry.type == "compaction":
+            last = entry
+    if last is None:
+        return ""
+    narrative = last.data.get("narrative")
+    if narrative is None:
+        narrative = str(last.data.get("summary", "")).split("<ledger>", 1)[0]
+    return str(narrative).strip()
 
 
 def _parse_claims(text: str) -> list[dict]:
@@ -298,7 +318,9 @@ def compact(
     main_response = _complete_with_retry(
         provider,
         _narrative_messages(
-            serialize_items(raw[: plan.main_end], settings.tool_result_truncate_chars), view
+            serialize_items(raw[: plan.main_end], settings.tool_result_truncate_chars),
+            view,
+            _previous_narrative(store),
         ),
         settings.summary_max_tokens,
     )
@@ -317,6 +339,7 @@ def compact(
         "compaction",
         {
             "summary": summary,
+            "narrative": narrative,
             "first_kept_entry_id": kept[0].entry_id,
             "tokens_before": tokens,
             "tokens_after": tokens_after,

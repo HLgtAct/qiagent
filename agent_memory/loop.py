@@ -18,7 +18,7 @@ from .compaction import (
 from .extract import ToolResult, extract_from_tool_result, extract_user_facts
 from .ledger import FactRecord, LedgerView, apply_record, fact_to_dict, replay
 from .provider import Provider
-from .recall import recall
+from .recall import format_hits, recall
 from .session import SessionStore
 
 ALLOWED_COMMANDS = ("python", "python3", "pytest", "node", "npm", "ls", "cat", "echo", "grep")
@@ -168,15 +168,7 @@ def _recall_text(store: SessionStore, args: dict) -> str:
         args.get("path"),
         int(args.get("top_k") or 5),
     )
-    if not hits:
-        return "[无命中] 档案中没有匹配内容，不要编造。"
-    blocks = []
-    for hit in hits:
-        neighbors = ", ".join(hit.neighbor_ids) or "无"
-        blocks.append(
-            f"entry={hit.entry_id} type={hit.entry_type} score={hit.score} 相邻={neighbors}\n{hit.text}"
-        )
-    return "\n\n".join(blocks)
+    return format_hits(hits)
 
 
 def _record_facts(view: LedgerView, store: SessionStore, records: list[FactRecord]) -> None:

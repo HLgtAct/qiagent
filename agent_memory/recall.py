@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 MAX_HIT_CHARS = 2000
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,19 @@ def _entry_text(entry: Any) -> str:
     return str(data)
 
 
+def query_tokens(query: str) -> list[str]:
+    # 中文没有空格，整串当一个 token 几乎不可能命中；连续汉字切成二元组。
+    tokens: list[str] = []
+    for chunk in _normalize(query).split():
+        tokens.extend(part for part in _CJK_RUN.split(chunk) if part)
+        for run in _CJK_RUN.findall(chunk):
+            if len(run) == 1:
+                tokens.append(run)
+            else:
+                tokens.extend(run[i : i + 2] for i in range(len(run) - 1))
+    return tokens
+
+
 def recall(
     entries: list[Any],
     query: str,
@@ -39,7 +53,7 @@ def recall(
     path: str | None = None,
     top_k: int = 5,
 ) -> list[RecallHit]:
-    tokens = [token for token in _normalize(query).split() if token]
+    tokens = query_tokens(query)
     if not tokens or top_k <= 0:
         return []
     wanted_path = _normalize(path) if path else None
@@ -60,3 +74,15 @@ def recall(
         hits.append(RecallHit(entry.id, entry.type, text[:MAX_HIT_CHARS], score, neighbors))
     hits.sort(key=lambda hit: -hit.score)
     return hits[:top_k]
+
+
+def format_hits(hits: list[RecallHit]) -> str:
+    if not hits:
+        return "[无命中] 档案中没有匹配内容，不要编造。"
+    blocks = []
+    for hit in hits:
+        neighbors = ", ".join(hit.neighbor_ids) or "无"
+        blocks.append(
+            f"entry={hit.entry_id} type={hit.entry_type} score={hit.score} 相邻={neighbors}\n{hit.text}"
+        )
+    return "\n\n".join(blocks)

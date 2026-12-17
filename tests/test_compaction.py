@@ -15,7 +15,7 @@ from agent_memory.compaction import (
 )
 from agent_memory.extract import ToolResult, extract_from_tool_result, extract_user_facts
 from agent_memory.ledger import apply_record, fact_to_dict, replay, serialize_active
-from agent_memory.provider import FauxProvider, Response
+from agent_memory.provider import FauxProvider, Response, estimate_tokens
 from agent_memory.session import ContextItem, SessionStore
 
 SETTINGS = CompactionSettings(
@@ -110,7 +110,7 @@ class CompactionTest(unittest.TestCase):
         self.assertEqual(kept_ids[0], result.first_kept_entry_id)
         self.assertEqual(len(context), 1 + len(kept_ids))
 
-    def test_narrative_input_excludes_previous_summary(self):
+    def test_previous_narrative_is_carried_without_old_ledger(self):
         view = _long_session(self.store)
         state = {"n": 0}
 
@@ -124,8 +124,16 @@ class CompactionTest(unittest.TestCase):
         _long_session(self.store, rounds=6)
         second = compact(self.store, view, provider, SETTINGS)
         self.assertIsNotNone(second)
-        for call in provider.calls[1:]:
-            self.assertNotIn("OLD-SUMMARY-MARKER", json.dumps(call["messages"], ensure_ascii=False))
+        user_input = provider.calls[-1]["messages"][1]["content"]
+        self.assertIn("<previous_summary>\nOLD-SUMMARY-MARKER\n</previous_summary>", user_input)
+        self.assertNotIn("<ledger>", user_input)
+        self.assertIn("NEW-NARRATIVE", second.summary)
+
+    def test_first_compaction_has_no_previous_summary(self):
+        view = _long_session(self.store)
+        provider = FauxProvider([NARRATIVE])
+        compact(self.store, view, provider, SETTINGS)
+        self.assertNotIn("<previous_summary>", provider.calls[0]["messages"][1]["content"])
 
     def test_provider_failure_leaves_no_compaction_entry(self):
         view = _long_session(self.store)
@@ -193,6 +201,17 @@ class CompactionTest(unittest.TestCase):
         result = compact(self.store, view, provider, settings)
         self.assertIsNotNone(result)
         self.assertEqual(result.claims_accepted, 0)
+
+
+class TokenEstimateTest(unittest.TestCase):
+    def test_chinese_counts_one_token_per_char(self):
+        self.assertEqual(estimate_tokens("给模块加缓存"), 6)
+
+    def test_ascii_keeps_quarter_ratio(self):
+        self.assertEqual(estimate_tokens("x" * 400), 100)
+
+    def test_mixed_text_sums_both_parts(self):
+        self.assertEqual(estimate_tokens("缓存" + "a" * 8), 4)
 
 
 class CutPointTest(unittest.TestCase):

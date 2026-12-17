@@ -17,6 +17,7 @@ from muti_agent.harness import (
     HarnessHooks,
     TurnSnapshot,
 )
+from muti_agent.harness.tools import HarnessToolContext
 
 
 def _settings(**overrides) -> CompactionSettings:
@@ -218,7 +219,10 @@ class CompactionPolicyTest(unittest.IsolatedAsyncioTestCase):
 
             facts = {record.key: record.value for record in store.fact_records()}
             self.assertEqual(facts.get("cmd:failed"), "pytest -q")
-            self.assertEqual(facts.get("test:unit.status"), "fail")
+            self.assertEqual(
+                [value for key, value in facts.items() if key.startswith("test:")],
+                ["fail"],
+            )
 
     async def test_failed_file_tool_does_not_record_modification(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +491,30 @@ class CompactionRestoreTest(unittest.IsolatedAsyncioTestCase):
                     for entry in stored
                 )
             )
+
+    async def test_recall_tool_reads_original_from_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SessionStore(str(Path(tmp) / "session.jsonl"))
+            store.append("message", {"role": "tool", "content": "AssertionError: 期望 3 实际 13"})
+            policy = CompactionPolicy(
+                store=store,
+                provider=FauxProvider(lambda messages: "unused"),
+                settings=_settings(),
+            )
+            executor = FunctionToolExecutor()
+            policy.register_recall_tool(executor)
+
+            self.assertIn("session_recall", [spec.name for spec in executor.specs()])
+            result = await executor.execute(
+                ToolCall(id="r1", name="session_recall", arguments={"query": "期望实际"}),
+                HarnessToolContext(run_id="r", trace_id="t", turn=1, tool_call_id="r1"),
+            )
+            self.assertIn("期望 3 实际 13", result.content)
+            miss = await executor.execute(
+                ToolCall(id="r2", name="session_recall", arguments={"query": "nothing"}),
+                HarnessToolContext(run_id="r", trace_id="t", turn=1, tool_call_id="r2"),
+            )
+            self.assertIn("[无命中]", miss.content)
 
 
 if __name__ == "__main__":

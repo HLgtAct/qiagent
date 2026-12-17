@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import dataclass
 
-from agent_memory.recall import MAX_HIT_CHARS, recall
+from agent_memory.recall import MAX_HIT_CHARS, format_hits, query_tokens, recall
 
 
 @dataclass
@@ -71,6 +71,16 @@ class RecallTest(unittest.TestCase):
 
     def test_empty_query_returns_empty(self):
         self.assertEqual(recall(entries(), "   "), [])
+
+    def test_chinese_query_without_spaces_hits(self):
+        hits = recall(entries(), "模块缓存")
+        self.assertEqual([hit.entry_id for hit in hits], ["e1"])
+
+    def test_query_tokens_split_cjk_into_bigrams(self):
+        self.assertEqual(query_tokens("user模块缓存"), ["user", "模块", "块缓", "缓存"])
+
+    def test_format_hits_reports_no_hit(self):
+        self.assertIn("[无命中]", format_hits([]))
 
 
 if __name__ == "__main__":

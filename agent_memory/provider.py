@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -24,8 +25,14 @@ class Provider(Protocol):
     ) -> Response: ...
 
 
+_CJK_CHAR = re.compile(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]")
+
+
 def estimate_tokens(text: str) -> int:
-    return max(1, len(str(text)) // 4)
+    # 中文约 1 字 1 token，按 len//4 会低估 3~4 倍，导致压缩水位线触发过晚。
+    raw = str(text)
+    cjk = len(_CJK_CHAR.findall(raw))
+    return max(1, cjk + (len(raw) - cjk) // 4)
 
 
 def _zero_usage() -> dict:
