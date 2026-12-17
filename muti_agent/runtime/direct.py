@@ -52,6 +52,7 @@ from ..harness import (
     compose_hooks,
 )
 from ..harness.tools import HarnessToolContext
+from ..skills import SkillRegistry
 from .blackboard_hooks import BlackboardHooks, value_as_text
 from .deadline import Deadline
 from .delegation import SubAgentTool
@@ -225,10 +226,12 @@ class _MainToolExecutor:
             accepted = self._accept_dispatch(call, context)
         if not accepted:
             return reject("DISPATCH_LIMIT_EXCEEDED", "超过单轮并行派发上限或本轮总派发上限，未执行该子 Agent。")
+        skill_registry = getattr(self.orchestrator.runner, "skill_registry", None)
         preflight = resolve_launch_contract(
             agent=agent.name, registry=self.orchestrator.registry,
             tool_registry=self.orchestrator.tool_registry, config=self.orchestrator.config,
             principal=self.principal, depth=0,
+            skill_names=skill_registry.names() if skill_registry is not None else None,
         )
         if not preflight.ok:
             return reject(preflight.code, preflight.message)
@@ -377,9 +380,12 @@ class DirectOrchestrator:
         context_hooks: HarnessHooks | None = None,
         blackboard: Blackboard | None = None,
         blackboard_hooks: BlackboardHooks | None = None,
+        skill_registry: SkillRegistry | None = None,
     ) -> None:
         self.config = config or RuntimeConfig()
         self.config.validate()
+        if runner is not None and skill_registry is not None:
+            raise ValueError("传入 runner 时请在 runner 上配置 skill_registry")
         self.registry = registry
         self.tool_registry = tool_registry
         self.tracer = tracer or NoopTracer()
@@ -414,6 +420,7 @@ class DirectOrchestrator:
             state=self.state,
             blackboard=blackboard,
             blackboard_hooks=self.blackboard_hooks,
+            skill_registry=skill_registry,
         )
         # One semaphore for the whole orchestrator; creating it inside a
         # dispatch function would only cap a single turn.

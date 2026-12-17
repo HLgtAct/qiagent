@@ -8,12 +8,16 @@ a dry run, because executing arbitrary files is a separate sandbox decision.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
-from ..core.tools import FunctionTool, ToolContext, ToolResult, ToolRegistry
+from ..core.tool_access import SKILL_SCRIPT_TOOL
+from ..core.tools import FunctionTool, ToolContext, ToolResult
 from .models import SkillDefinition
-from .session import SkillSession
+from .session import SkillActivation, SkillSession
+
+LOAD_SKILL_TOOL = "load_skill"
+RUN_SKILL_SCRIPT_TOOL = SKILL_SCRIPT_TOOL
 
 
 class SkillScriptRunner(Protocol):
@@ -52,7 +56,15 @@ class DryRunScriptRunner:
 def build_skill_tools(
     session: SkillSession,
     runner: SkillScriptRunner | None = None,
+    *,
+    include_scripts: bool = True,
+    on_activate: Callable[[SkillActivation], None] | None = None,
 ) -> tuple[FunctionTool, ...]:
+    """Build per-session tools; they close over one agent's visible skills.
+
+    Never register these into a shared ``ToolRegistry``: the enum and the
+    session binding belong to a single agent run.
+    """
     runner = runner or DryRunScriptRunner()
     names = [entry.name for entry in session.index()]
 
@@ -64,6 +76,8 @@ def build_skill_tools(
             activation = session.activation(name)
         except ValueError as exc:
             return ToolResult(str(exc), is_error=True)
+        if on_activate is not None:
+            on_activate(activation)
         skill = activation.skill
         lines = [activation.body or "(empty body)"]
         if skill.scripts:
@@ -98,28 +112,31 @@ def build_skill_tools(
             return ToolResult(str(exc), is_error=True)
         return await runner.run(activation.skill, script, extra, context)
 
-    return (
-        FunctionTool(
-            name="load_skill",
-            description=(
-                "读取一个已装配 skill 的正文与资源清单。只读。"
-                "【何时调用】需要按某套流程执行任务时。"
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "name": {
-                        "type": "string",
-                        "enum": names or [""],
-                    }
-                },
-                "required": ["name"],
-                "additionalProperties": False,
-            },
-            handler=load_skill,
+    load_tool = FunctionTool(
+        name=LOAD_SKILL_TOOL,
+        description=(
+            "读取一个已装配 skill 的正文与资源清单，并把后续可用工具收窄到该 skill"
+            " 声明的范围。只读。【何时调用】需要按某套流程执行任务时。"
         ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "enum": names or [""],
+                }
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        handler=load_skill,
+    )
+    if not include_scripts:
+        return (load_tool,)
+    return (
+        load_tool,
         FunctionTool(
-            name="run_skill_script",
+            name=RUN_SKILL_SCRIPT_TOOL,
             description=(
                 "运行 skill 目录内声明的脚本；脚本必须位于 scripts/ 且已登记。"
                 "【何时调用】skill 正文要求执行某个脚本时。"
@@ -150,14 +167,3 @@ def resolve_script(skill: SkillDefinition, script: str):
     if relative not in skill.scripts:
         raise ValueError(f"script is not declared: {script!r}")
     return candidate
-
-
-def register_skill_tools(
-    registry: ToolRegistry,
-    session: SkillSession,
-    runner: SkillScriptRunner | None = None,
-) -> tuple[str, ...]:
-    tools = build_skill_tools(session, runner)
-    for tool in tools:
-        registry.register(tool, replace=True)
-    return tuple(tool.spec.name for tool in tools)

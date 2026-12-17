@@ -14,6 +14,9 @@ from .models import AgentDefinition, Principal
 from .tools import Tool, ToolRegistry
 
 _SUBAGENT_TOOL = "subagent"
+SKILL_SCRIPT_TOOL = "run_skill_script"
+# Provided by the runtime rather than the ToolRegistry, so not existence-checked.
+RUNTIME_TOOLS = frozenset({_SUBAGENT_TOOL, SKILL_SCRIPT_TOOL})
 
 
 class ToolAccessError(ValueError):
@@ -65,7 +68,7 @@ def assemble_tools(
 ) -> dict[str, Tool]:
     """Resolve the effective tool set, failing fast on bad declarations."""
     declared = sorted(
-        {name for name in agent.tools if name != _SUBAGENT_TOOL}
+        {name for name in agent.tools if name not in RUNTIME_TOOLS}
     )
     unknown = [name for name in declared if not registry.contains(name)]
     if unknown:
@@ -73,8 +76,11 @@ def assemble_tools(
             f"Agent {agent.name} 声明了未注册工具：{', '.join(unknown)}"
         )
     if policy is not None:
+        checked = declared + (
+            [SKILL_SCRIPT_TOOL] if SKILL_SCRIPT_TOOL in agent.tools else []
+        )
         denied = [
-            name for name in declared if not policy.allows(principal, name)
+            name for name in checked if not policy.allows(principal, name)
         ]
         if denied:
             raise ToolAccessError(

@@ -2,21 +2,32 @@
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
+from muti_agent.agents import AgentRegistry
+from muti_agent.agents.preflight import resolve_launch_contract
 from muti_agent.core import (
     AgentDefinition,
+    DispatchRequest,
     EventBus,
+    FunctionTool,
     InMemoryArtifactStore,
+    LLMResponse,
     Principal,
+    RuntimeConfig,
+    ScriptedLLM,
     SharedState,
+    ToolAccessPolicy,
+    ToolCall,
     ToolContext,
     ToolRegistry,
+    ToolResult,
 )
 from muti_agent.runtime import NoopTracer
+from muti_agent.runtime.runner import ChildAgentRunner
 from muti_agent.skills import (
     CaseOutcome,
-    DryRunScriptRunner,
     KeywordSkillRouter,
     SkillConfigurationError,
     SkillRegistry,
@@ -24,7 +35,6 @@ from muti_agent.skills import (
     build_skill_tools,
     compare_strategies,
     load_skills,
-    register_skill_tools,
 )
 
 _SKILL_TEMPLATE = """---
@@ -231,13 +241,151 @@ class SkillToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(outcome.is_error)
         self.assertIn("not declared", outcome.content)
 
-    def test_register_skill_tools(self):
-        registry = ToolRegistry()
-        names = register_skill_tools(
-            registry, self.session, DryRunScriptRunner()
+    def test_load_only_mode_omits_script_tool(self):
+        tools = build_skill_tools(self.session, include_scripts=False)
+        self.assertEqual([tool.spec.name for tool in tools], ["load_skill"])
+
+    async def test_on_activate_receives_narrowed_activation(self):
+        seen = []
+        tools = build_skill_tools(self.session, on_activate=seen.append)
+        await tools[0].run({"name": "alpha"}, _context())
+        self.assertEqual(seen[0].tool_names, ("read_lines", "run_skill_script"))
+
+
+def _runtime_tools(calls: list) -> ToolRegistry:
+    async def record(arguments, context):
+        calls.append(context.trace_id)
+        return ToolResult(content="ok")
+
+    registry = ToolRegistry()
+    for name in ("read_lines", "apply_patch"):
+        registry.register(FunctionTool(
+            name=name,
+            description=name,
+            parameters={"type": "object", "properties": {}},
+            handler=record,
+            mutation=name == "apply_patch",
+        ))
+    return registry
+
+
+def _call(tool: str, call_id: str, **arguments) -> LLMResponse:
+    return LLMResponse(tool_calls=(ToolCall(id=call_id, name=tool, arguments=arguments),))
+
+
+class SkillRuntimeWiringTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        _write_skill(root, "alpha", allowed="allowed-tools: read_lines")
+        self.skills = SkillRegistry(load_skills(root).skills)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, agent, llm, calls, *, skills=True, config=None):
+        agents = AgentRegistry()
+        agents.register(agent)
+        return ChildAgentRunner(
+            llm=llm,
+            registry=agents,
+            tool_registry=_runtime_tools(calls),
+            config=config or RuntimeConfig(),
+            tracer=NoopTracer(),
+            events=EventBus(),
+            store=InMemoryArtifactStore(),
+            state=SharedState(),
+            skill_registry=self.skills if skills else None,
         )
-        self.assertEqual(names, ("load_skill", "run_skill_script"))
-        self.assertTrue(registry.contains("load_skill"))
+
+    async def _run(self, runner, agent):
+        return await runner.run(
+            DispatchRequest(agent=agent.name, task_objective="修复", expected_output="结论"),
+            principal=Principal(user_id="u-1", roles=frozenset({"developer"})),
+            session_id="s-1",
+        )
+
+    async def test_loaded_skill_narrows_tools_at_execution(self):
+        agent = replace(_agent("alpha"), tools=("read_lines", "apply_patch"))
+        seen_specs = []
+        script = [
+            _call("load_skill", "c1", name="alpha"),
+            _call("apply_patch", "c2"),
+            _call("read_lines", "c3"),
+            LLMResponse(content="done"),
+        ]
+
+        def respond(messages, tools, model):
+            seen_specs.append(sorted(spec.name for spec in tools))
+            return script.pop(0)
+
+        calls = []
+        runner = self._runner(agent, ScriptedLLM(responder=respond), calls)
+        result = await self._run(runner, agent)
+        self.assertTrue(result.is_success, result.summary)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("apply_patch", seen_specs[0])
+        self.assertIn("load_skill", seen_specs[0])
+        self.assertNotIn("apply_patch", seen_specs[1])
+        self.assertIn("load_skill", seen_specs[1])
+
+    async def test_skill_index_is_injected_into_system_prompt(self):
+        agent = _agent("alpha")
+        prompts = []
+
+        def respond(messages, tools, model):
+            prompts.append(messages[0].content)
+            return LLMResponse(content="done")
+
+        runner = self._runner(agent, ScriptedLLM(responder=respond), [])
+        await self._run(runner, agent)
+        self.assertIn("- alpha (v0.1.0)", prompts[0])
+
+    async def test_declared_missing_skill_is_config_error(self):
+        agent = _agent("missing")
+        runner = self._runner(agent, ScriptedLLM(responses=[]), [])
+        result = await self._run(runner, agent)
+        self.assertEqual(result.error_code, "INVALID_AGENT_CONFIG")
+
+    async def test_without_skill_registry_runtime_is_unchanged(self):
+        agent = replace(_agent("alpha"), tools=("read_lines",))
+        specs = []
+
+        def respond(messages, tools, model):
+            specs.append(sorted(spec.name for spec in tools))
+            return LLMResponse(content="done")
+
+        runner = self._runner(agent, ScriptedLLM(responder=respond), [], skills=False)
+        result = await self._run(runner, agent)
+        self.assertTrue(result.is_success, result.summary)
+        self.assertNotIn("load_skill", specs[0])
+
+    async def test_script_tool_requires_skills_and_role_grant(self):
+        agent = replace(_agent(), tools=("run_skill_script",))
+        runner = self._runner(agent, ScriptedLLM(responses=[]), [])
+        result = await self._run(runner, agent)
+        self.assertEqual(result.error_code, "INVALID_AGENT_CONFIG")
+
+        agent = replace(_agent("alpha"), tools=("read_lines", "run_skill_script"))
+        policy = ToolAccessPolicy(roles={"developer": frozenset({"read_lines"})})
+        runner = self._runner(
+            agent, ScriptedLLM(responses=[]), [],
+            config=RuntimeConfig(tool_access=policy),
+        )
+        result = await self._run(runner, agent)
+        self.assertEqual(result.error_code, "INVALID_AGENT_CONFIG")
+        self.assertIn("run_skill_script", result.summary)
+
+    def test_preflight_reports_skill_misconfiguration(self):
+        agents = AgentRegistry()
+        agents.register(_agent("missing"))
+        outcome = resolve_launch_contract(
+            agent="worker",
+            registry=agents,
+            tool_registry=ToolRegistry(),
+            skill_names=self.skills.names(),
+        )
+        self.assertEqual(outcome.code, "missing_skill")
 
 
 class SkillRoutingTest(unittest.TestCase):

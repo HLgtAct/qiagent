@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from ..core.config import RuntimeConfig
 from ..core.models import AgentDefinition, Principal
+from ..core.tool_access import RUNTIME_TOOLS, SKILL_SCRIPT_TOOL
 from ..core.tools import ToolRegistry
 from .registry import AgentRegistry
 
@@ -38,6 +40,7 @@ def resolve_launch_contract(
     context: str | None = None,
     principal: Principal | None = None,
     depth: int = 0,
+    skill_names: Collection[str] | None = None,
 ) -> PreflightResult:
     config = config or RuntimeConfig()
     try:
@@ -69,7 +72,7 @@ def resolve_launch_contract(
             f"context must be fresh or fork; got {effective_context!r}",
         )
 
-    declared_tools = [name for name in definition.tools if name != "subagent"]
+    declared_tools = [name for name in definition.tools if name not in RUNTIME_TOOLS]
     missing_tools = [
         name for name in declared_tools if not tool_registry.contains(name)
     ]
@@ -80,6 +83,8 @@ def resolve_launch_contract(
         )
 
     if principal is not None and config.tool_access is not None:
+        if SKILL_SCRIPT_TOOL in definition.tools:
+            declared_tools.append(SKILL_SCRIPT_TOOL)
         denied_tools = [
             name
             for name in declared_tools
@@ -90,6 +95,19 @@ def resolve_launch_contract(
                 "tool_not_granted",
                 "tools not granted to principal: "
                 + ", ".join(sorted(denied_tools)),
+            )
+
+    if SKILL_SCRIPT_TOOL in definition.tools and not definition.skills:
+        return _fail(
+            "invalid_skill_config",
+            f"agent {agent!r} declares {SKILL_SCRIPT_TOOL} but no skills",
+        )
+    if skill_names is not None:
+        missing_skills = [name for name in definition.skills if name not in skill_names]
+        if missing_skills:
+            return _fail(
+                "missing_skill",
+                "unloaded skills: " + ", ".join(sorted(missing_skills)),
             )
 
     if "subagent" in definition.tools:
@@ -129,6 +147,7 @@ def _digest(agent: AgentDefinition, context: str) -> str:
         "name": agent.name,
         "system_prompt": agent.system_prompt,
         "tools": list(agent.tools),
+        "skills": list(agent.skills),
         "allowed_agents": list(agent.allowed_agents)
         if agent.allowed_agents is not None
         else None,

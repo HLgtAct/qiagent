@@ -23,10 +23,11 @@ from .models import (
 from .registry import KeywordSkillRouter, SkillRegistry
 from .session import SkillActivation, SkillSession
 from .tools import (
+    LOAD_SKILL_TOOL,
+    RUN_SKILL_SCRIPT_TOOL,
     DryRunScriptRunner,
     SkillScriptRunner,
     build_skill_tools,
-    register_skill_tools,
     resolve_script,
 )
 
@@ -36,6 +37,8 @@ __all__ = [
     "DryRunScriptRunner",
     "GoldCase",
     "KeywordSkillRouter",
+    "LOAD_SKILL_TOOL",
+    "RUN_SKILL_SCRIPT_TOOL",
     "SkillActivation",
     "SkillConfigurationError",
     "SkillDefinition",
@@ -50,7 +53,6 @@ __all__ = [
     "build_skill_tools",
     "compare_strategies",
     "load_skills",
-    "register_skill_tools",
     "resolve_script",
     "skill_digest",
     "summarize",
