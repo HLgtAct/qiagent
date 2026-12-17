@@ -639,6 +639,7 @@ class DispatchRequest:
     allow_partial: bool = False
     goal_id: str | None = None
     required: bool = True
+    constraints: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -662,6 +663,7 @@ class DispatchRequest:
             "allow_partial": self.allow_partial,
             "goal_id": self.goal_id,
             "required": self.required,
+            "constraints": list(self.constraints),
         }
 
     @classmethod
@@ -687,6 +689,7 @@ class DispatchRequest:
             allow_partial=data.get("allow_partial", False),
             goal_id=data.get("goal_id"),
             required=data.get("required", True),
+            constraints=tuple(str(item) for item in data.get("constraints", ())),
         )
 
 

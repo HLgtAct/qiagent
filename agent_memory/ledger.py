@@ -130,6 +130,14 @@ def replay(records: list[FactRecord]) -> LedgerView:
     return view
 
 
+def active_constraints(view: LedgerView) -> tuple[str, ...]:
+    return tuple(
+        view.active[key].value
+        for key in sorted(view.active)
+        if key_type(key) == "stable-constraint"
+    )
+
+
 def version_chain(view: LedgerView, record_id: str) -> list[FactRecord]:
     chain: list[FactRecord] = []
     seen: set[str] = set()

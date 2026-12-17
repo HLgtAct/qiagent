@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError
 from agent_memory.ledger import (
     FactRecord,
     LedgerView,
+    active_constraints,
     adjudicate,
     apply_record,
     key_type,
@@ -24,6 +25,18 @@ def rec(id, key, value, kind, ts, supersedes=None, restore=None, entries=("e1",)
         supersedes=supersedes,
         restore=restore,
     )
+
+
+class ActiveConstraintsTest(unittest.TestCase):
+    def test_only_constraint_keys_are_returned(self):
+        view = replay(
+            [
+                rec("c1", "constraint:deps", "禁止新增依赖", "user", 1.0),
+                rec("f1", "file:read", "src/a.py", "tool", 2.0),
+                rec("d1", "decision:cache", "自建 Map", "llm", 3.0),
+            ]
+        )
+        self.assertEqual(active_constraints(view), ("禁止新增依赖",))
 
 
 class ReplayTest(unittest.TestCase):

@@ -62,6 +62,7 @@ from ..harness import (
     compose_hooks,
 )
 from ..harness.tools import HarnessToolContext
+from ..procedural_memory import PlaybookMemory, RetrievalQuery
 from ..skills import (
     LOAD_SKILL_TOOL,
     SKILL_CONTROL_TOOLS,
@@ -382,6 +383,7 @@ class ChildAgentRunner(ChildDispatcher):
         skill_registry: SkillRegistry | None = None,
         skill_script_runner: SkillScriptRunner | None = None,
         skill_router: KeywordSkillRouter | None = None,
+        procedural_memory: PlaybookMemory | None = None,
     ) -> None:
         self.llm = (
             llm
@@ -406,6 +408,7 @@ class ChildAgentRunner(ChildDispatcher):
         self.skill_registry = skill_registry
         self.skill_script_runner = skill_script_runner
         self.skill_router = skill_router or KeywordSkillRouter()
+        self.procedural_memory = procedural_memory
 
     async def run(
         self,
@@ -524,6 +527,23 @@ class ChildAgentRunner(ChildDispatcher):
             if session.active_names:
                 text += f"\n\n上一轮已激活的 skill 仍然生效：{', '.join(session.active_names)}"
             messages[0] = replace(messages[0], content=text)
+        if self.procedural_memory is not None:
+            hints = self.procedural_memory.recall(
+                RetrievalQuery(
+                    task=request.task_objective,
+                    role=agent.name,
+                    available_tools=frozenset(executor.tools),
+                )
+            )
+            if hints:
+                messages[0] = replace(
+                    messages[0],
+                    content=messages[0].content
+                    + "\n\n历史成功流程（仅供参考，不必照搬）：\n"
+                    + "\n".join(hint.render() for hint in hints),
+                )
+            # TODO(memory): 运行结束后以 ledger.assess 的验收结论（而非模型自报）
+            # 构造 RunTrace 调用 remember，并对本次注入的 hints 调用 record_outcome。
         warned = {"usage": False}
         pending_steer: list[ChatMessage] = []
         cancel_event = asyncio.Event()

@@ -27,12 +27,14 @@ from agent_memory.compaction import (
     microcompact_items,
 )
 from agent_memory.extract import (
+    ConstraintExtractor,
     ToolResult as MemoryToolResult,
     extract_from_tool_result,
     extract_user_facts,
 )
 from agent_memory.ledger import (
     LedgerView,
+    active_constraints,
     apply_record,
     fact_to_dict,
     replay,
@@ -48,6 +50,19 @@ from .tools import FunctionToolExecutor, HarnessToolContext
 logger = logging.getLogger(__name__)
 
 RECALL_TOOL_NAME = "session_recall"
+OVERFLOW_MARKERS = (
+    "context_length",
+    "maximum context",
+    "too many tokens",
+    "context window",
+    "reduce the length",
+)
+
+
+def is_context_overflow(error: BaseException | str) -> bool:
+    lowered = str(error).lower()
+    return any(marker in lowered for marker in OVERFLOW_MARKERS)
+
 RECALL_TOOL_PARAMETERS: Mapping[str, Any] = {
     "type": "object",
     "properties": {
@@ -84,12 +99,14 @@ class CompactionPolicy:
         settings: CompactionSettings | None = None,
         extract_facts: bool = True,
         overhead_tokens: int = 0,
+        constraint_extractor: ConstraintExtractor = extract_user_facts,
     ) -> None:
         self.store = store
         self.provider = provider
         self.settings = settings or CompactionSettings()
         self.extract_facts = extract_facts
         self.overhead_tokens = max(0, overhead_tokens)
+        self.constraint_extractor = constraint_extractor
         self.view: LedgerView = replay(store.fact_records())
         self.events: list[CompactionEvent] = []
         self.last_error: str | None = None
@@ -100,6 +117,17 @@ class CompactionPolicy:
 
     def as_hooks(self) -> HarnessHooks:
         return HarnessHooks(prepare_next_turn=self.prepare_next_turn)
+
+    def active_constraints(self) -> tuple[str, ...]:
+        return active_constraints(self.view)
+
+    async def handle_overflow(
+        self, messages: Sequence[ChatMessage]
+    ) -> TurnPatch | None:
+        """上下文超限后的强制压缩入口，返回 None 表示无法恢复。"""
+        # TODO(memory): 同步 messages 后以 extra_tokens=context_window 强制触发 compact，
+        # 先丢弃触发溢出的最后一条 assistant；压缩仍失败则返回 None 让 run 失败。
+        return None
 
     def register_recall_tool(self, executor: FunctionToolExecutor) -> None:
         """microcompact 占位符会指向 session_recall，启用压缩时应一并注册。"""
@@ -264,7 +292,7 @@ class CompactionPolicy:
 
     def _extract(self, message: ChatMessage, entry_id: str) -> None:
         if message.role == "user":
-            records = extract_user_facts(
+            records = self.constraint_extractor(
                 message.content,
                 entry_id,
                 ts=self.store.now(),

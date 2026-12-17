@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 from ..core.config import RuntimeConfig
@@ -49,12 +49,16 @@ class SubAgentTool:
         config: RuntimeConfig,
         events: EventBus,
         tracer: Tracer,
+        constraint_source: Callable[[], Sequence[str]] | None = None,
     ) -> None:
         self.agent = agent
         self.dispatcher = dispatcher
         self.config = config
         self.events = events
         self.tracer = tracer
+        # 通常传 CompactionPolicy.active_constraints，让子 Agent 继承父会话的用户约束。
+        # TODO(memory): 子 Agent 结束后把其 file:/cmd:/test: 工具事实合并回父账本。
+        self.constraint_source = constraint_source
 
     @property
     def spec(self):
@@ -142,6 +146,9 @@ class SubAgentTool:
             if self.agent.context == "fork"
             else (),
             output_schema=output_schema,
+            constraints=tuple(self.constraint_source())
+            if self.constraint_source is not None
+            else (),
         )
 
         await self.events.publish(

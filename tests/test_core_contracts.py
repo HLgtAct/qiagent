@@ -2,6 +2,7 @@
 
 import unittest
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 from muti_agent.core import (
     AgentDefinition,
@@ -137,6 +138,19 @@ class CoreContractsTest(unittest.TestCase):
         self.assertEqual(messages[0].role, "system")
         self.assertIn(CHILD_BOUNDARY_INSTRUCTION, messages[0].content)
         self.assertIn("检查认证流程", messages[-1].content)
+
+    def test_child_messages_inherit_parent_constraints(self):
+        request = DispatchRequest(
+            agent="scout",
+            task_objective="检查认证流程",
+            expected_output="文件清单",
+            constraints=("禁止新增依赖",),
+        )
+        messages = build_child_messages("你是侦察 Agent", request)
+        self.assertIn("- 禁止新增依赖", messages[0].content)
+        self.assertEqual(DispatchRequest.from_dict(request.to_dict()), request)
+        plain = build_child_messages("你是侦察 Agent", replace(request, constraints=()))
+        self.assertNotIn("用户约束", plain[0].content)
 
 
 class TaskAcceptanceTest(unittest.TestCase):

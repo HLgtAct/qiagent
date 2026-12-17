@@ -5,6 +5,7 @@ import hashlib
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Protocol
 
 from .ledger import FactRecord, fact_id
 
@@ -92,6 +93,23 @@ class ToolResult:
     content: str
     exit_code: int | None = None
     is_error: bool = False
+
+
+class ConstraintExtractor(Protocol):
+    """用户原话 → 约束事实。默认实现是关键词规则 extract_user_facts。"""
+
+    # TODO(memory): 增加 LLM 抽取实现——模型输出 key/value/spans，
+    # 复用 validate_claim 的引用校验后以 source_kind="user" 入账，
+    # 解决关键词漏判、逗号切句与未命中主题无法 supersede 的问题。
+    def __call__(
+        self,
+        text: str,
+        entry_id: str,
+        *,
+        ts: float = 0.0,
+        is_first: bool = False,
+        active: Mapping[str, FactRecord] | None = None,
+    ) -> list[FactRecord]: ...
 
 
 def _norm_path(path: object) -> str:

@@ -553,6 +553,9 @@ class AgentHarness:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        # TODO(memory): 上下文超限时先强制压缩再重试一次，
+                        # 判定与压缩入口见 harness.context.is_context_overflow /
+                        # CompactionPolicy.handle_overflow；需新增 HarnessHooks 字段接入。
                         llm_span.set_status(
                             "ERROR",
                             f"{type(exc).__name__}: {str(exc)[:200]}",

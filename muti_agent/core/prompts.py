@@ -87,6 +87,10 @@ Rules:
 
 def build_child_messages(agent_prompt: str, request: DispatchRequest) -> list[ChatMessage]:
     system = f"{agent_prompt.strip()}\n\n{CHILD_BOUNDARY_INSTRUCTION}"
+    if request.constraints:
+        system += "\n\n用户约束（继承自父任务，必须遵守）：\n" + "\n".join(
+            f"- {item}" for item in request.constraints
+        )
     background = request.context_summary.strip() or "无"
     user_text = (
         f"任务目标：{request.task_objective}\n"
