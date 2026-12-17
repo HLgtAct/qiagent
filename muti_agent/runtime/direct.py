@@ -33,9 +33,9 @@ from ..core.models import (
 from ..core.prompts import MAIN_AGENT_SYSTEM_PROMPT
 from ..core.state import SharedState
 from ..core.storage import ArtifactStore, InMemoryArtifactStore
+from ..core.tool_access import authority_guard, guard_tool, resolve_tools
 from ..core.tools import (
     FunctionTool,
-    GuardedTool,
     Tool,
     ToolContext,
     ToolRegistry,
@@ -783,33 +783,17 @@ class DirectOrchestrator:
         )
 
     def _main_tool_map(self, principal: Principal) -> dict[str, Tool]:
-        tools: dict[str, Tool] = {}
-        policy = self.config.tool_access
-        for name in self.main_tools:
-            if not self.tool_registry.contains(name):
-                raise ValueError(f"主 Agent 声明了未注册工具：{name}")
-            if policy is not None and not policy.allows(principal, name):
-                raise ValueError(f"主 Agent 无权使用工具：{name}")
-            tools[name] = GuardedTool(
-                self.tool_registry.get(name),
-                validate=self.config.validate_tool_arguments,
-                max_output_chars=self.config.tool_output_max_chars,
-            )
-        return tools
+        resolved = resolve_tools(
+            self.main_tools,
+            principal,
+            self.tool_registry,
+            self.config.tool_access,
+            owner="主 Agent",
+        )
+        return {name: guard_tool(tool, self.config) for name, tool in resolved.items()}
 
     def _authority_guard(self, tool: Tool) -> str | None:
-        action = tool.authority_action
-        if action is None:
-            return None
-        decision = self.config.authority.resolve(action)
-        if decision == "forbid":
-            return f"权限策略禁止操作：{action}。"
-        if decision == "confirm":
-            return (
-                f"操作 {action} 需要人工审批，但当前运行未接入审批管理器，"
-                "已拒绝执行。"
-            )
-        return None
+        return authority_guard(tool, self.config)
 
     async def _audit_answer(
         self, text: str

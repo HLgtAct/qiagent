@@ -5,7 +5,7 @@ description: >
   【何时调用】需要少量、明确的代码修改并附带验证结果时。
   【何时不调用】只需要分析、评审或检索，或改动范围尚未确认时。
 version: 0.1.0
-allowed-tools: read_lines, search_text, run_skill_script
+allowed-tools: read_lines, search_text, apply_patch, run_skill_script
 triggers: 实现, 修改, 修复, patch, refactor
 ---
 

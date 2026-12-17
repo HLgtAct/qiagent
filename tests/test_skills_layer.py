@@ -220,13 +220,22 @@ class SkillToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tool.mutation)
         self.assertEqual(tool.authority_action, "execute_mutation")
 
+        await self.tools["load_skill"].run({"name": "alpha"}, _context())
         outcome = await tool.run(
             {"skill": "alpha", "script": "scripts/run.py"}, _context()
         )
         self.assertFalse(outcome.is_error)
         self.assertIn("[dry-run]", outcome.content)
 
+    async def test_script_requires_active_skill(self):
+        outcome = await self.tools["run_skill_script"].run(
+            {"skill": "alpha", "script": "scripts/run.py"}, _context()
+        )
+        self.assertTrue(outcome.is_error)
+        self.assertIn("未激活", outcome.content)
+
     async def test_script_path_escape_is_rejected(self):
+        await self.tools["load_skill"].run({"name": "alpha"}, _context())
         outcome = await self.tools["run_skill_script"].run(
             {"skill": "alpha", "script": "../outside.py"}, _context()
         )
@@ -234,6 +243,7 @@ class SkillToolsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("escapes", outcome.content)
 
     async def test_undeclared_script_is_rejected(self):
+        await self.tools["load_skill"].run({"name": "alpha"}, _context())
         (self.root / "alpha" / "helper.py").write_text("print(2)", encoding="utf-8")
         outcome = await self.tools["run_skill_script"].run(
             {"skill": "alpha", "script": "helper.py"}, _context()
@@ -243,13 +253,93 @@ class SkillToolsTest(unittest.IsolatedAsyncioTestCase):
 
     def test_load_only_mode_omits_script_tool(self):
         tools = build_skill_tools(self.session, include_scripts=False)
-        self.assertEqual([tool.spec.name for tool in tools], ["load_skill"])
+        self.assertEqual(
+            [tool.spec.name for tool in tools], ["load_skill", "unload_skill"]
+        )
 
-    async def test_on_activate_receives_narrowed_activation(self):
+    async def test_on_change_fires_on_load_and_unload(self):
         seen = []
-        tools = build_skill_tools(self.session, on_activate=seen.append)
-        await tools[0].run({"name": "alpha"}, _context())
-        self.assertEqual(seen[0].tool_names, ("read_lines", "run_skill_script"))
+        tools = {t.spec.name: t for t in build_skill_tools(
+            self.session, on_change=lambda s: seen.append(s.active_names)
+        )}
+        await tools["load_skill"].run({"name": "alpha"}, _context())
+        await tools["unload_skill"].run({"name": "alpha"}, _context())
+        self.assertEqual(seen, [("alpha",), ()])
+        outcome = await tools["unload_skill"].run({"name": "alpha"}, _context())
+        self.assertTrue(outcome.is_error)
+
+
+class SkillStackingTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        root = Path(self._tmp.name)
+        _write_skill(root, "alpha", allowed="allowed-tools: read_lines")
+        _write_skill(root, "beta", allowed="allowed-tools: search_text, ghost")
+        _write_skill(root, "gamma", allowed="")
+        self.registry = SkillRegistry(load_skills(root).skills)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _session(self, **kwargs):
+        return SkillSession(
+            _agent("alpha", "beta", "gamma"),
+            self.registry,
+            ("read_lines", "search_text", "apply_patch"),
+            **kwargs,
+        )
+
+    def test_stacked_skills_union_within_agent_surface(self):
+        session = self._session()
+        self.assertIsNone(session.effective_tools())
+        session.activate("alpha")
+        self.assertEqual(session.effective_tools(), {"read_lines"})
+        activation = session.activate("beta")
+        self.assertEqual(activation.dropped_tools, ("ghost",))
+        self.assertEqual(session.effective_tools(), {"read_lines", "search_text"})
+        session.deactivate("alpha")
+        self.assertEqual(session.effective_tools(), {"search_text"})
+
+    def test_unnarrowed_skill_restores_agent_surface(self):
+        session = self._session()
+        session.activate("alpha")
+        session.activate("gamma")
+        self.assertEqual(
+            session.effective_tools(), {"read_lines", "search_text", "apply_patch"}
+        )
+
+    def test_max_active_evicts_oldest_and_restore_skips_unknown(self):
+        session = self._session(max_active=2)
+        session.activate("alpha")
+        session.activate("beta")
+        session.activate("gamma")
+        self.assertEqual(session.active_names, ("beta", "gamma"))
+        fresh = self._session()
+        self.assertEqual(fresh.restore(["beta", "removed"]), ("beta",))
+
+
+class StrictLoaderAndRouterTest(unittest.TestCase):
+    def test_unknown_allowed_tool_is_diagnosed_with_known_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_skill(root, "alpha", allowed="allowed-tools: read_lines, raed_lines")
+            _write_skill(root, "beta", allowed="allowed-tools: read lines")
+            loose = load_skills(root)
+            strict = load_skills(root, known_tools={"read_lines"})
+        self.assertEqual([s.name for s in loose.skills], ["alpha"])
+        self.assertIn("malformed", loose.diagnostics[0].message)
+        self.assertEqual(strict.skills, ())
+        self.assertTrue(any("raed_lines" in d.message for d in strict.diagnostics))
+
+    def test_router_matches_whole_ascii_words(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_skill(root, "alpha")
+            skill = load_skills(root).skills[0]
+        router = KeywordSkillRouter()
+        self.assertIsNone(router.route("inspect the dispatcher", [skill]))
+        self.assertEqual(router.route("please patch it", [skill]).name, "alpha")
+        self.assertEqual(router.route("修复登录 bug", [skill]).name, "alpha")
 
 
 def _runtime_tools(calls: list) -> ToolRegistry:
@@ -386,6 +476,70 @@ class SkillRuntimeWiringTest(unittest.IsolatedAsyncioTestCase):
             skill_names=self.skills.names(),
         )
         self.assertEqual(outcome.code, "missing_skill")
+
+    async def test_active_skill_survives_into_next_turn(self):
+        agent = replace(_agent("alpha"), tools=("read_lines", "apply_patch"))
+        state = SharedState()
+        calls = []
+
+        def build(script, prompts):
+            def respond(messages, tools, model):
+                prompts.append((messages[0].content, sorted(s.name for s in tools)))
+                return script.pop(0)
+            runner = self._runner(agent, ScriptedLLM(responder=respond), calls)
+            runner.state = state
+            return runner
+
+        first_prompts = []
+        await self._run(build(
+            [_call("load_skill", "c1", name="alpha"), LLMResponse(content="ok")],
+            first_prompts,
+        ), agent)
+        self.assertEqual(state.get("skills.active:s-1:worker"), ["alpha"])
+
+        second_prompts = []
+        result = await self._run(build(
+            [_call("apply_patch", "c2"), LLMResponse(content="done")],
+            second_prompts,
+        ), agent)
+        self.assertTrue(result.is_success, result.summary)
+        system, specs = second_prompts[0]
+        self.assertIn("上一轮已激活的 skill 仍然生效：alpha", system)
+        self.assertNotIn("apply_patch", specs)
+        self.assertEqual(calls, [])
+
+    async def test_unload_skill_restores_full_surface(self):
+        agent = replace(_agent("alpha"), tools=("read_lines", "apply_patch"))
+        script = [
+            _call("load_skill", "c1", name="alpha"),
+            _call("unload_skill", "c2", name="alpha"),
+            _call("apply_patch", "c3"),
+            LLMResponse(content="done"),
+        ]
+        calls = []
+        runner = self._runner(
+            agent, ScriptedLLM(responder=lambda m, t, mo: script.pop(0)), calls,
+        )
+        result = await self._run(runner, agent)
+        self.assertTrue(result.is_success, result.summary)
+        self.assertEqual(len(calls), 1)
+
+
+class BundledAssetsTest(unittest.TestCase):
+    def test_builtin_agents_and_skills_are_consistent(self):
+        from muti_agent.agents.loader import load_builtin_agents
+        from muti_agent.runtime.workspace_tools import build_workspace_tools
+
+        tools = {tool.spec.name for tool in build_workspace_tools(Path("."))}
+        loaded = load_skills(known_tools=tools | {"apply_patch", "run_skill_script"})
+        self.assertEqual(loaded.diagnostics, ())
+        registry = SkillRegistry(loaded.skills)
+        for agent in load_builtin_agents().agents:
+            with self.subTest(agent=agent.name):
+                registry.visible_for(agent)
+                surface = set(agent.tools)
+                for skill in registry.visible_for(agent):
+                    self.assertLessEqual(set(skill.allowed_tools), surface)
 
 
 class SkillRoutingTest(unittest.TestCase):

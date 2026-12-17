@@ -7,11 +7,12 @@ agent file cannot widen its own permissions.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
+from .config import RuntimeConfig
 from .models import AgentDefinition, Principal
-from .tools import Tool, ToolRegistry
+from .tools import GuardedTool, Tool, ToolRegistry
 
 _SUBAGENT_TOOL = "subagent"
 SKILL_SCRIPT_TOOL = "run_skill_script"
@@ -67,23 +68,49 @@ def assemble_tools(
     policy: ToolAccessPolicy | None = None,
 ) -> dict[str, Tool]:
     """Resolve the effective tool set, failing fast on bad declarations."""
-    declared = sorted(
-        {name for name in agent.tools if name not in RUNTIME_TOOLS}
+    return resolve_tools(
+        agent.tools, principal, registry, policy, owner=f"Agent {agent.name}"
     )
+
+
+def resolve_tools(
+    names: Iterable[str],
+    principal: Principal,
+    registry: ToolRegistry,
+    policy: ToolAccessPolicy | None = None,
+    *,
+    owner: str,
+) -> dict[str, Tool]:
+    """Single decision point for "declared ∩ role policy", shared by main and child agents."""
+    names = tuple(names)
+    declared = sorted({name for name in names if name not in RUNTIME_TOOLS})
     unknown = [name for name in declared if not registry.contains(name)]
     if unknown:
-        raise ToolAccessError(
-            f"Agent {agent.name} 声明了未注册工具：{', '.join(unknown)}"
-        )
+        raise ToolAccessError(f"{owner} 声明了未注册工具：{', '.join(unknown)}")
     if policy is not None:
-        checked = declared + (
-            [SKILL_SCRIPT_TOOL] if SKILL_SCRIPT_TOOL in agent.tools else []
-        )
-        denied = [
-            name for name in checked if not policy.allows(principal, name)
-        ]
+        checked = declared + ([SKILL_SCRIPT_TOOL] if SKILL_SCRIPT_TOOL in names else [])
+        denied = [name for name in checked if not policy.allows(principal, name)]
         if denied:
-            raise ToolAccessError(
-                f"Agent {agent.name} 声明了角色越权工具：{', '.join(denied)}"
-            )
+            raise ToolAccessError(f"{owner} 声明了角色越权工具：{', '.join(denied)}")
     return {name: registry.get(name) for name in declared}
+
+
+def guard_tool(tool: Tool, config: RuntimeConfig) -> GuardedTool:
+    return GuardedTool(
+        tool,
+        validate=config.validate_tool_arguments,
+        max_output_chars=config.tool_output_max_chars,
+    )
+
+
+def authority_guard(tool: Tool, config: RuntimeConfig) -> str | None:
+    """Return a denial message when the authority policy blocks this tool, else None."""
+    action = tool.authority_action
+    if action is None:
+        return None
+    decision = config.authority.resolve(action)
+    if decision == "forbid":
+        return f"权限策略禁止操作：{action}。"
+    if decision == "confirm":
+        return f"操作 {action} 需要人工审批，但当前运行未接入审批管理器，已拒绝执行。"
+    return None

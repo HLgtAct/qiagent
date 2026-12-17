@@ -9,7 +9,7 @@ directory. Agents that declare a skill which failed to load fail later in
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -19,6 +19,7 @@ from .models import SkillDefinition, skill_digest
 
 DEFAULT_SKILLS_DIR = Path(__file__).resolve().parents[2] / "skills"
 _NAME_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
+_TOOL_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}$")
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,16 @@ class SkillLoadResult:
     sources: Mapping[str, str] = field(default_factory=dict)
 
 
-def load_skills(directory: str | Path | None = None) -> SkillLoadResult:
+def load_skills(
+    directory: str | Path | None = None,
+    *,
+    known_tools: Collection[str] | None = None,
+) -> SkillLoadResult:
+    """Load skills; ``known_tools`` turns unknown ``allowed-tools`` into diagnostics.
+
+    An unknown tool name in ``allowed-tools`` would otherwise be dropped silently
+    at activation time, so a typo quietly narrows the skill to fewer tools.
+    """
     root = Path(directory) if directory is not None else DEFAULT_SKILLS_DIR
     by_name: dict[str, SkillDefinition] = {}
     origin: dict[str, str] = {}
@@ -78,6 +88,21 @@ def load_skills(directory: str | Path | None = None) -> SkillLoadResult:
         allowed_tools = _tuple(
             _pick(document.metadata, "allowed-tools", "allowed_tools", "allowedTools")
         )
+        malformed = [tool for tool in allowed_tools if not _TOOL_PATTERN.match(tool)]
+        if malformed:
+            diagnostics.append(
+                SkillLoadDiagnostic(str(entry), f"malformed allowed-tools: {malformed}")
+            )
+            continue
+        if known_tools is not None:
+            unknown = sorted(set(allowed_tools) - set(known_tools))
+            if unknown:
+                diagnostics.append(
+                    SkillLoadDiagnostic(
+                        str(entry), f"allowed-tools references unknown tools: {unknown}"
+                    )
+                )
+                continue
         triggers = _tuple(_pick(document.metadata, "triggers", "keywords"))
         body = document.body.strip()
         skill = SkillDefinition(

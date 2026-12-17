@@ -25,6 +25,8 @@ from .session import SkillActivation, SkillSession
 from .tools import (
     LOAD_SKILL_TOOL,
     RUN_SKILL_SCRIPT_TOOL,
+    SKILL_CONTROL_TOOLS,
+    UNLOAD_SKILL_TOOL,
     DryRunScriptRunner,
     SkillScriptRunner,
     build_skill_tools,
@@ -39,6 +41,8 @@ __all__ = [
     "KeywordSkillRouter",
     "LOAD_SKILL_TOOL",
     "RUN_SKILL_SCRIPT_TOOL",
+    "SKILL_CONTROL_TOOLS",
+    "UNLOAD_SKILL_TOOL",
     "SkillActivation",
     "SkillConfigurationError",
     "SkillDefinition",

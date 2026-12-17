@@ -32,7 +32,13 @@ from ..core.models import (
 from ..core.prompts import build_child_messages
 from ..core.state import SharedState
 from ..core.storage import ArtifactStore
-from ..core.tool_access import SKILL_SCRIPT_TOOL, ToolAccessError, assemble_tools
+from ..core.tool_access import (
+    SKILL_SCRIPT_TOOL,
+    ToolAccessError,
+    assemble_tools,
+    authority_guard,
+    guard_tool,
+)
 from ..core.tools import (
     BudgetSignal,
     GuardedTool,
@@ -58,7 +64,8 @@ from ..harness import (
 from ..harness.tools import HarnessToolContext
 from ..skills import (
     LOAD_SKILL_TOOL,
-    SkillActivation,
+    SKILL_CONTROL_TOOLS,
+    KeywordSkillRouter,
     SkillConfigurationError,
     SkillRegistry,
     SkillScriptRunner,
@@ -152,12 +159,15 @@ class _ChildToolExecutor:
                 "search_blackboard", runner.blackboard_hooks.search_tool
             )
         self.skill_session: SkillSession | None = None
-        self.active_skill: SkillActivation | None = None
         self._bind_skills()
         self.budget = ToolBudgetTracker(runner.config.tool_budget)
         self.mutations = 0
         self.consecutive_failures = 0
         self.nested_usage = Usage()
+
+    @property
+    def skill_state_key(self) -> str:
+        return f"skills.active:{self.session_id}:{self.agent.name}"
 
     def _bind_skills(self) -> None:
         wants_script = SKILL_SCRIPT_TOOL in self.agent.tools
@@ -168,7 +178,7 @@ class _ChildToolExecutor:
                     f"{SKILL_SCRIPT_TOOL} 需要 Agent 声明 skills 且运行时接入 skill_registry"
                 )
             return
-        for name in (LOAD_SKILL_TOOL, SKILL_SCRIPT_TOOL):
+        for name in (*SKILL_CONTROL_TOOLS, SKILL_SCRIPT_TOOL):
             if name in self.tools:
                 raise AgentConfigurationError(f"工具名冲突：{name} 是保留的 skill 工具")
         surface = set(self.tools) | ({SKILL_SCRIPT_TOOL} if wants_script else set())
@@ -176,23 +186,27 @@ class _ChildToolExecutor:
             session = SkillSession(self.agent, registry, tuple(surface))
         except SkillConfigurationError as exc:
             raise AgentConfigurationError(str(exc)) from exc
+        session.restore(self.runner.state.get(self.skill_state_key, ()))
 
-        def activate(activation: SkillActivation) -> None:
-            self.active_skill = activation
+        def persist(current: SkillSession) -> None:
+            self.runner.state.set(
+                self.skill_state_key, list(current.active_names), source="skills"
+            )
 
         for tool in build_skill_tools(
             session,
             self.runner.skill_script_runner,
             include_scripts=wants_script,
-            on_activate=activate,
+            on_change=persist,
         ):
             self.tools[tool.spec.name] = self.runner._guard(tool)
         self.skill_session = session
 
     def _skill_allows(self, name: str) -> bool:
-        if self.active_skill is None or name == LOAD_SKILL_TOOL:
+        if self.skill_session is None or name in SKILL_CONTROL_TOOLS:
             return True
-        return name in self.active_skill.tool_names
+        allowed = self.skill_session.effective_tools()
+        return allowed is None or name in allowed
 
     def _inject_nested_dispatch(self) -> None:
         if "subagent" not in self.agent.tools:
@@ -249,11 +263,13 @@ class _ChildToolExecutor:
             raise KeyError(call.name)
         attempt = None
         if not self._skill_allows(call.name):
+            active = ", ".join(self.skill_session.active_names)
+            allowed = ", ".join(sorted(self.skill_session.effective_tools())) or "无"
             message = (
-                f"工具 {call.name} 不在当前 skill {self.active_skill.skill.name} "
-                f"的允许范围内：{', '.join(self.active_skill.tool_names) or '无'}"
+                f"工具 {call.name} 不在当前 skill（{active}）的允许范围内：{allowed}。"
+                f"如需切换流程请先调用 unload_skill。"
             )
-            attributes = {"skill.name": self.active_skill.skill.name, "skill.denied": True}
+            attributes = {"skill.active": list(self.skill_session.active_names), "skill.denied": True}
             if isinstance(tool, _NestedSubAgentTool):
                 attempt = self.ledger.start(call.arguments, call.id, tool.agent.name)
                 attempt.result = SubAgentResult.failure(
@@ -365,6 +381,7 @@ class ChildAgentRunner(ChildDispatcher):
         blackboard_hooks: BlackboardHooks | None = None,
         skill_registry: SkillRegistry | None = None,
         skill_script_runner: SkillScriptRunner | None = None,
+        skill_router: KeywordSkillRouter | None = None,
     ) -> None:
         self.llm = (
             llm
@@ -388,6 +405,7 @@ class ChildAgentRunner(ChildDispatcher):
         )
         self.skill_registry = skill_registry
         self.skill_script_runner = skill_script_runner
+        self.skill_router = skill_router or KeywordSkillRouter()
 
     async def run(
         self,
@@ -494,14 +512,18 @@ class ChildAgentRunner(ChildDispatcher):
 
         messages = build_child_messages(agent.system_prompt, request)
         if executor.skill_session is not None:
-            messages[0] = replace(
-                messages[0],
-                content=(
-                    f"{messages[0].content}\n\n可用 skill（需要按流程执行时先调用 "
-                    f"{LOAD_SKILL_TOOL}，加载后工具范围会收窄到该 skill 声明的工具）：\n"
-                    f"{executor.skill_session.index_text()}"
-                ),
+            session = executor.skill_session
+            text = (
+                f"{messages[0].content}\n\n可用 skill（需要按流程执行时先调用 "
+                f"{LOAD_SKILL_TOOL}，加载后工具范围收窄到已激活 skill 声明工具的并集）：\n"
+                f"{session.index_text()}"
             )
+            routed = self.skill_router.route(request.task_objective, session.visible)
+            if routed is not None:
+                text += f"\n\n建议 skill：{routed.name}（依据任务描述匹配，仅供参考）"
+            if session.active_names:
+                text += f"\n\n上一轮已激活的 skill 仍然生效：{', '.join(session.active_names)}"
+            messages[0] = replace(messages[0], content=text)
         warned = {"usage": False}
         pending_steer: list[ChatMessage] = []
         cancel_event = asyncio.Event()
@@ -671,25 +693,10 @@ class ChildAgentRunner(ChildDispatcher):
         return {name: self._guard(tool) for name, tool in assembled.items()}
 
     def _guard(self, tool: Tool) -> GuardedTool:
-        return GuardedTool(
-            tool,
-            validate=self.config.validate_tool_arguments,
-            max_output_chars=self.config.tool_output_max_chars,
-        )
+        return guard_tool(tool, self.config)
 
     def _authority_guard(self, tool: Tool) -> str | None:
-        action = tool.authority_action
-        if action is None:
-            return None
-        decision = self.config.authority.resolve(action)
-        if decision == "forbid":
-            return f"权限策略禁止操作：{action}。"
-        if decision == "confirm":
-            return (
-                f"操作 {action} 需要人工审批，但当前运行未接入审批管理器，"
-                "已拒绝执行。"
-            )
-        return None
+        return authority_guard(tool, self.config)
 
     async def _attention(
         self,

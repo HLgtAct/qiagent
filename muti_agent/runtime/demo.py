@@ -20,6 +20,7 @@ from ..core.models import Principal, ToolCall, Usage, UserRequest
 from ..core.state import SharedState
 from ..core.storage import InMemoryArtifactStore
 from ..core.tools import ToolRegistry
+from ..skills import RUN_SKILL_SCRIPT_TOOL, SkillRegistry, load_skills
 from .direct import DirectOrchestrator
 from .tracing import ObservabilityTracer
 from .workspace_tools import build_workspace_tools
@@ -142,6 +143,13 @@ def build_demo():
     for tool in build_workspace_tools(REPO_ROOT):
         tools.register(tool)
 
+    # apply_patch is not wired in the demo, but skills may legitimately reference it.
+    loaded = load_skills(
+        known_tools={*tools.names(), RUN_SKILL_SCRIPT_TOOL, "apply_patch"}
+    )
+    for diagnostic in loaded.diagnostics:
+        print(f"[skill] {diagnostic.path}: {diagnostic.message}")
+
     sink = MemorySpanSink()
     exporter = SpanExporter(sink, flush_interval=0.01)
     exporter.start()
@@ -156,6 +164,7 @@ def build_demo():
         events=EventBus(),
         store=InMemoryArtifactStore(),
         state=SharedState(),
+        skill_registry=SkillRegistry(loaded.skills),
     )
     return orchestrator, exporter, sink
 

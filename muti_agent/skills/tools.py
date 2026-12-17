@@ -14,10 +14,12 @@ from typing import Any, Protocol
 from ..core.tool_access import SKILL_SCRIPT_TOOL
 from ..core.tools import FunctionTool, ToolContext, ToolResult
 from .models import SkillDefinition
-from .session import SkillActivation, SkillSession
+from .session import SkillSession
 
 LOAD_SKILL_TOOL = "load_skill"
+UNLOAD_SKILL_TOOL = "unload_skill"
 RUN_SKILL_SCRIPT_TOOL = SKILL_SCRIPT_TOOL
+SKILL_CONTROL_TOOLS = frozenset({LOAD_SKILL_TOOL, UNLOAD_SKILL_TOOL})
 
 
 class SkillScriptRunner(Protocol):
@@ -58,7 +60,7 @@ def build_skill_tools(
     runner: SkillScriptRunner | None = None,
     *,
     include_scripts: bool = True,
-    on_activate: Callable[[SkillActivation], None] | None = None,
+    on_change: Callable[[SkillSession], None] | None = None,
 ) -> tuple[FunctionTool, ...]:
     """Build per-session tools; they close over one agent's visible skills.
 
@@ -68,16 +70,28 @@ def build_skill_tools(
     runner = runner or DryRunScriptRunner()
     names = [entry.name for entry in session.index()]
 
+    def changed() -> None:
+        if on_change is not None:
+            on_change(session)
+
+    def surface_line() -> str:
+        allowed = session.effective_tools()
+        if allowed is None:
+            return "当前未收窄工具。"
+        return (
+            f"当前激活 skill：{', '.join(session.active_names)}；"
+            f"可用工具（收窄后）：{', '.join(sorted(allowed)) or '无'}"
+        )
+
     async def load_skill(
         arguments: Mapping[str, Any], context: ToolContext
     ) -> ToolResult:
         name = str(arguments.get("name", ""))
         try:
-            activation = session.activation(name)
+            activation = session.activate(name)
         except ValueError as exc:
             return ToolResult(str(exc), is_error=True)
-        if on_activate is not None:
-            on_activate(activation)
+        changed()
         skill = activation.skill
         lines = [activation.body or "(empty body)"]
         if skill.scripts:
@@ -86,9 +100,12 @@ def build_skill_tools(
             lines.append(
                 "资源：\n" + "\n".join(f"- {item}" for item in skill.resources)
             )
-        lines.append(
-            f"可用工具（收窄后）：{', '.join(activation.tool_names) or '无'}"
-        )
+        if activation.dropped_tools:
+            lines.append(
+                "注意：以下工具在 skill 中声明但当前 Agent 不可用，已忽略："
+                + ", ".join(activation.dropped_tools)
+            )
+        lines.append(surface_line())
         return ToolResult(
             content="\n\n".join(lines),
             attributes={
@@ -96,7 +113,21 @@ def build_skill_tools(
                 "skill.version": skill.version,
                 "skill.digest": skill.digest,
                 "skill.narrowed": activation.narrowed,
+                "skill.active": list(session.active_names),
+                "skill.dropped_tools": list(activation.dropped_tools),
             },
+        )
+
+    async def unload_skill(
+        arguments: Mapping[str, Any], context: ToolContext
+    ) -> ToolResult:
+        name = str(arguments.get("name", ""))
+        if not session.deactivate(name):
+            return ToolResult(f"skill 未激活：{name}", is_error=True)
+        changed()
+        return ToolResult(
+            content=f"已卸载 skill：{name}。{surface_line()}",
+            attributes={"skill.name": name, "skill.active": list(session.active_names)},
         )
 
     async def run_skill_script(
@@ -105,6 +136,10 @@ def build_skill_tools(
         name = str(arguments.get("skill", ""))
         script = str(arguments.get("script", ""))
         extra = str(arguments.get("arguments", "") or "")
+        if name not in session.active_names:
+            return ToolResult(
+                f"skill 未激活：{name}；请先调用 {LOAD_SKILL_TOOL}", is_error=True
+            )
         try:
             activation = session.activation(name)
             resolve_script(activation.skill, script)
@@ -112,29 +147,35 @@ def build_skill_tools(
             return ToolResult(str(exc), is_error=True)
         return await runner.run(activation.skill, script, extra, context)
 
+    name_schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string", "enum": names or [""]}},
+        "required": ["name"],
+        "additionalProperties": False,
+    }
     load_tool = FunctionTool(
         name=LOAD_SKILL_TOOL,
         description=(
-            "读取一个已装配 skill 的正文与资源清单，并把后续可用工具收窄到该 skill"
-            " 声明的范围。只读。【何时调用】需要按某套流程执行任务时。"
+            "读取一个已装配 skill 的正文与资源清单，并把后续可用工具收窄到已激活"
+            " skill 声明范围的并集。只读。【何时调用】需要按某套流程执行任务时。"
         ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "enum": names or [""],
-                }
-            },
-            "required": ["name"],
-            "additionalProperties": False,
-        },
+        parameters=name_schema,
         handler=load_skill,
     )
+    unload_tool = FunctionTool(
+        name=UNLOAD_SKILL_TOOL,
+        description=(
+            "卸载一个已激活的 skill，恢复其收窄前的工具范围。只读。"
+            "【何时调用】该流程已完成、需要切换到其它工作时。"
+        ),
+        parameters=name_schema,
+        handler=unload_skill,
+    )
     if not include_scripts:
-        return (load_tool,)
+        return (load_tool, unload_tool)
     return (
         load_tool,
+        unload_tool,
         FunctionTool(
             name=RUN_SKILL_SCRIPT_TOOL,
             description=(

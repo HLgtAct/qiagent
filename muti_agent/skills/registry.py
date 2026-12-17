@@ -6,6 +6,7 @@ skills it declares, and a declared-but-missing skill is a configuration error.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 
 from ..core.models import AgentDefinition
@@ -43,7 +44,15 @@ class SkillRegistry:
 
 
 class KeywordSkillRouter:
-    """Deterministic fallback router; ties resolve to None on purpose."""
+    """Deterministic fallback router; unresolved ties return None on purpose.
+
+    Score = 2 per matched trigger + 1 per description term hit. ASCII triggers
+    match whole words so ``patch`` does not fire on ``dispatcher``; CJK triggers
+    use substring matching because Chinese text has no word boundaries.
+    """
+
+    def __init__(self, *, min_score: int = 2) -> None:
+        self.min_score = min_score
 
     def route(
         self,
@@ -51,14 +60,33 @@ class KeywordSkillRouter:
         skills: Iterable[SkillDefinition],
     ) -> SkillDefinition | None:
         lowered = task_text.lower()
-        scored = [
-            (sum(1 for trigger in skill.triggers if trigger.lower() in lowered), skill)
-            for skill in skills
-            if skill.triggers
-        ]
-        scored = [item for item in scored if item[0] > 0]
+        words = set(_WORD.findall(lowered))
+        scored = []
+        for skill in skills:
+            score = 2 * sum(1 for trigger in skill.triggers if _hit(trigger, lowered, words))
+            if score:
+                score += sum(1 for term in _terms(skill.description) if term in words)
+            if score >= self.min_score:
+                scored.append((score, skill))
         if not scored:
             return None
         best = max(score for score, _ in scored)
         winners = [skill for score, skill in scored if score == best]
         return winners[0] if len(winners) == 1 else None
+
+
+_WORD = re.compile(r"[a-z0-9_]+")
+
+
+def _hit(trigger: str, lowered: str, words: set[str]) -> bool:
+    trigger = trigger.lower().strip()
+    if not trigger:
+        return False
+    if trigger.isascii():
+        parts = _WORD.findall(trigger)
+        return bool(parts) and all(part in words for part in parts)
+    return trigger in lowered
+
+
+def _terms(description: str) -> set[str]:
+    return {word for word in _WORD.findall(description.lower()) if len(word) > 3}

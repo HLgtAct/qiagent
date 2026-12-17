@@ -4,7 +4,7 @@ description: >
   实现 Agent，在明确边界内修改文件并回报变更证据。
   【何时调用】需要把已确认的方案落成代码、配置或文档改动时调用。
   【何时不调用】只需要分析、评审或检索，或改动范围与验收标准尚未确认时不要调用。
-tools: read_lines, search_text, apply_patch
+tools: read_lines, search_text, apply_patch, run_skill_script
 context: fresh
 acceptanceRole: writer
 maxTurns: 12
