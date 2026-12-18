@@ -24,6 +24,7 @@ from muti_agent.harness import (
     HarnessLimits,
     HarnessStop,
     HarnessToolResult,
+    LLMFailure,
     ToolRegistryExecutor,
     TurnPatch,
     TurnSnapshot,
@@ -620,6 +621,138 @@ class _RecordingLLM:
     ):
         self.calls.append(list(messages))
         return self.responses.pop(0)
+
+
+class LLMRecoveryHookTest(unittest.IsolatedAsyncioTestCase):
+    def llm(self, *responses):
+        calls = []
+        queue = list(responses)
+
+        def respond(messages, tools, model):
+            calls.append(tuple(messages))
+            result = queue.pop(0)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        return ScriptedLLM(responder=respond), calls
+
+    async def test_recovery_retries_same_turn_and_preserves_transcript(self):
+        llm, calls = self.llm(RuntimeError("context_length"), LLMResponse(content="done"))
+        failures = []
+
+        def recover(failure):
+            failures.append(failure)
+            return TurnPatch(messages=(ChatMessage(role="user", content="short"),))
+
+        result = await AgentHarness(
+            llm=llm, hooks=HarnessHooks(on_llm_error=recover),
+            limits=HarnessLimits(max_turns=1),
+        ).run("original")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.turns, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][0].content, "short")
+        self.assertEqual(result.messages[0].content, "original")
+        self.assertIsInstance(failures[0], LLMFailure)
+        self.assertEqual(failures[0].messages[0].content, "original")
+
+    async def test_second_failure_is_not_retried_again(self):
+        llm, calls = self.llm(RuntimeError("context_length"), RuntimeError("still too many tokens"))
+        recovered = []
+
+        def recover(failure):
+            recovered.append(failure)
+            return TurnPatch(messages=(ChatMessage(role="user", content="short"),))
+
+        result = await AgentHarness(llm=llm, hooks=HarnessHooks(on_llm_error=recover)).run("long")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(recovered), 1)
+        self.assertIn("still too many tokens", result.error)
+
+    async def test_no_recovery_or_hook_failure_does_not_retry(self):
+        def broken(failure):
+            raise ValueError("cannot compact")
+
+        for recover in (None, lambda failure: None, broken):
+            with self.subTest(recover=recover):
+                llm, calls = self.llm(RuntimeError("context_length"))
+                result = await AgentHarness(llm=llm, hooks=HarnessHooks(on_llm_error=recover)).run("long")
+                self.assertEqual(result.status, "failed")
+                self.assertEqual(len(calls), 1)
+
+    async def test_composed_recovery_uses_first_successful_handler(self):
+        llm, calls = self.llm(RuntimeError("context_length"), LLMResponse(content="done"))
+
+        def first(failure):
+            return TurnPatch(messages=(
+                ChatMessage(role="system", content="additional rules"),
+                ChatMessage(role="user", content="short"),
+            ))
+
+        async def second(failure):
+            self.fail("后续策略不应覆盖首个恢复结果")
+
+        hooks = compose_hooks(HarnessHooks(on_llm_error=first), HarnessHooks(on_llm_error=second))
+        result = await AgentHarness(llm=llm, hooks=hooks).run("long")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual([m.content for m in calls[1]], ["additional rules", "short"])
+
+    async def test_composed_recovery_skips_handlers_without_patch(self):
+        llm, calls = self.llm(RuntimeError("context_length"), LLMResponse(content="done"))
+        hooks = compose_hooks(
+            HarnessHooks(on_llm_error=lambda failure: None),
+            HarnessHooks(on_llm_error=lambda failure: TurnPatch(
+                messages=(ChatMessage(role="user", content="short"),),
+            )),
+        )
+        result = await AgentHarness(llm=llm, hooks=hooks).run("long")
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(calls[1][0].content, "short")
+
+    async def test_cancel_during_recovery_is_propagated(self):
+        llm, calls = self.llm(RuntimeError("context_length"))
+
+        async def recover(failure):
+            raise asyncio.CancelledError()
+
+        with self.assertRaises(asyncio.CancelledError):
+            await AgentHarness(llm=llm, hooks=HarnessHooks(on_llm_error=recover)).run("long")
+        self.assertEqual(len(calls), 1)
+
+    async def test_cancel_event_during_recovery_prevents_retry(self):
+        llm, calls = self.llm(RuntimeError("context_length"))
+        event = asyncio.Event()
+
+        def recover(failure):
+            event.set()
+            return TurnPatch(messages=(ChatMessage(role="user", content="short"),))
+
+        result = await AgentHarness(
+            llm=llm, hooks=HarnessHooks(on_llm_error=recover), cancel_event=event,
+        ).run("long")
+        self.assertEqual(result.status, "stopped")
+        self.assertEqual(len(calls), 1)
+
+    async def test_budget_guard_is_rechecked_before_retry(self):
+        llm, calls = self.llm(RuntimeError("context_length"))
+        checked = []
+
+        def guard(context):
+            checked.append(context)
+            if len(checked) == 2:
+                return HarnessStop(kind="usage_budget", status="failed", error="budget")
+
+        def recover(failure):
+            return TurnPatch(messages=(ChatMessage(role="user", content="short"),))
+
+        result = await AgentHarness(
+            llm=llm, hooks=HarnessHooks(on_llm_error=recover, before_llm=guard),
+        ).run("long")
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.stop_kind, "usage_budget")
+        self.assertEqual(len(calls), 1)
 
 
 class HookExtensionTest(unittest.IsolatedAsyncioTestCase):

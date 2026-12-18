@@ -292,12 +292,13 @@ def compact(
     settings: CompactionSettings,
     *,
     extra_tokens: int = 0,
+    force: bool = False,
 ) -> CompactionResult | None:
     items = store.context_items()
     tokens = context_tokens([item.message for item in items]) + max(
         0, extra_tokens
     )
-    if not needs_full_compaction(tokens, settings):
+    if not force and not needs_full_compaction(tokens, settings):
         return None
     raw = [item for item in items if item.kind == "message"]
     plan = plan_cut(raw, settings.keep_recent_tokens)

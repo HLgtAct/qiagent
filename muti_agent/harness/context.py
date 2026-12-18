@@ -17,7 +17,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from agent_memory.compaction import (
@@ -43,8 +43,8 @@ from agent_memory.provider import Provider, estimate_tokens
 from agent_memory.recall import format_hits, recall
 from agent_memory.session import SessionStore
 
-from ..core.models import ChatMessage
-from .loop import HarnessHooks, TurnPatch, TurnSnapshot
+from ..core.models import ChatMessage, ToolSpec
+from .loop import HarnessHooks, LLMFailure, TurnPatch, TurnSnapshot
 from .tools import FunctionToolExecutor, HarnessToolContext
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,7 @@ OVERFLOW_MARKERS = (
 def is_context_overflow(error: BaseException | str) -> bool:
     lowered = str(error).lower()
     return any(marker in lowered for marker in OVERFLOW_MARKERS)
+
 
 RECALL_TOOL_PARAMETERS: Mapping[str, Any] = {
     "type": "object",
@@ -116,18 +117,54 @@ class CompactionPolicy:
         self._system_messages: list[ChatMessage] = []
 
     def as_hooks(self) -> HarnessHooks:
-        return HarnessHooks(prepare_next_turn=self.prepare_next_turn)
+        return HarnessHooks(
+            prepare_next_turn=self.prepare_next_turn,
+            on_llm_error=self.on_llm_error,
+        )
 
     def active_constraints(self) -> tuple[str, ...]:
         return active_constraints(self.view)
 
-    async def handle_overflow(
-        self, messages: Sequence[ChatMessage]
-    ) -> TurnPatch | None:
-        """上下文超限后的强制压缩入口，返回 None 表示无法恢复。"""
-        # TODO(memory): 同步 messages 后以 extra_tokens=context_window 强制触发 compact，
-        # 先丢弃触发溢出的最后一条 assistant；压缩仍失败则返回 None 让 run 失败。
+    async def on_llm_error(self, failure: LLMFailure) -> TurnPatch | None:
+        if not is_context_overflow(failure.error):
+            return None
+        patch = await self.handle_overflow(failure.messages, tool_specs=failure.tool_specs)
+        if patch is not None and patch.messages is not None:
+            before = context_tokens([message.to_dict() for message in failure.context_messages])
+            after = context_tokens([message.to_dict() for message in patch.messages])
+            if after < before:
+                return patch
         return None
+
+    async def handle_overflow(
+        self, messages: Sequence[ChatMessage], *, tool_specs: Sequence[ToolSpec] = ()
+    ) -> TurnPatch | None:
+        try:
+            return await asyncio.to_thread(self._recover_sync, tuple(messages), tuple(tool_specs))
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            logger.exception("overflow compaction failed")
+            return None
+
+    def _recover_sync(
+        self, messages: tuple[ChatMessage, ...], tool_specs: tuple[ToolSpec, ...]
+    ) -> TurnPatch | None:
+        self._sync(messages)
+        overhead = self._overhead_tokens(tool_specs)
+        result = compact(
+            self.store,
+            self.view,
+            self.provider,
+            replace(self.settings, keep_recent_tokens=max(1, self.settings.keep_recent_tokens // 2)),
+            extra_tokens=overhead,
+            force=True,
+        )
+        if result is None or result.tokens_after >= result.tokens_before:
+            return None
+        self.events.append(CompactionEvent(
+            kind="overflow", tokens_before=result.tokens_before, tokens_after=result.tokens_after,
+        ))
+        return TurnPatch(messages=self._context_messages())
 
     def register_recall_tool(self, executor: FunctionToolExecutor) -> None:
         """microcompact 占位符会指向 session_recall，启用压缩时应一并注册。"""
@@ -208,7 +245,7 @@ class CompactionPolicy:
 
     def _prepare_sync(self, snapshot: TurnSnapshot) -> TurnPatch | None:
         self._sync(snapshot.messages)
-        overhead = self._overhead_tokens(snapshot)
+        overhead = self._overhead_tokens(snapshot.tool_specs)
         result = compact(
             self.store,
             self.view,
@@ -328,15 +365,15 @@ class CompactionPolicy:
         kept = [ChatMessage.from_dict(item.message) for item in items]
         return [*self._system_messages, *kept]
 
-    def _overhead_tokens(self, snapshot: TurnSnapshot) -> int:
+    def _overhead_tokens(self, tool_specs: Sequence[ToolSpec]) -> int:
         overhead = self.overhead_tokens + sum(
             estimate_tokens(message.content)
             for message in self._system_messages
         )
-        if snapshot.tool_specs:
+        if tool_specs:
             declarations = [
                 spec.to_function_declaration()
-                for spec in snapshot.tool_specs
+                for spec in tool_specs
             ]
             overhead += estimate_tokens(
                 json.dumps(declarations, ensure_ascii=False)

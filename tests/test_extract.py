@@ -1,9 +1,11 @@
 import inspect
+import json
 import unittest
 
 from agent_memory import extract
-from agent_memory.extract import ToolResult, extract_from_tool_result, extract_user_facts
+from agent_memory.extract import LLMConstraintExtractor, ToolResult, extract_from_tool_result, extract_user_facts
 from agent_memory.ledger import apply_record, replay
+from agent_memory.provider import FauxProvider, Response
 
 
 class ToolExtractionTest(unittest.TestCase):
@@ -166,6 +168,131 @@ class UserExtractionTest(unittest.TestCase):
 
     def test_update_cue_without_topic_is_ignored(self):
         self.assertEqual(extract_user_facts("现在允许我看看", "e4", ts=4.0), [])
+
+
+class LLMConstraintExtractionTest(unittest.TestCase):
+    def claim(self, value, **overrides):
+        return {
+            "key": "constraint:deps", "value": value,
+            "source_entry_ids": ["e2"], "spans": [value], **overrides,
+        }
+
+    def extractor(self, claims):
+        return LLMConstraintExtractor(FauxProvider([json.dumps(claims, ensure_ascii=False)]))
+
+    def test_keeps_complete_quote_without_keyword_or_comma_split(self):
+        text = "依赖列表保持原样，新增功能用标准库实现"
+        extractor = self.extractor([self.claim(text)])
+        records = extractor(text, "e2", ts=2.0, is_first=True)
+        self.assertEqual([r.key for r in records], ["task:goal", "constraint:deps"])
+        self.assertEqual(records[1].value, text)
+        self.assertEqual(records[1].source_kind, "user")
+        self.assertEqual(records[1].source_entry_ids, ("e2",))
+        self.assertEqual(records[1].ts, 2.0)
+
+    def test_rejects_paraphrase_even_with_genuine_span(self):
+        text = "不要新增依赖"
+        extractor = self.extractor([self.claim("允许新增依赖", spans=[text])])
+        self.assertEqual(extractor(text, "e2"), [])
+        self.assertEqual(extractor.rejected_claims, 1)
+
+    def test_rejects_clipped_negation_and_condition(self):
+        for text, value in (
+            ("不允许新增依赖", "允许新增依赖"),
+            ("不要 新增依赖", "新增依赖"),
+            ("如果测试失败，不要改配置", "不要改配置"),
+        ):
+            with self.subTest(text=text):
+                extractor = self.extractor([self.claim(value)])
+                self.assertEqual(extractor(text, "e2"), [])
+                self.assertEqual(extractor.rejected_claims, 1)
+
+    def test_rejects_plain_request_claiming_to_remove_constraint(self):
+        first = extract_user_facts("禁止新增依赖", "e1")[0]
+        text = "安装 requests"
+        extractor = self.extractor([self.claim(text, supersedes=first.id, update_span=text)])
+        self.assertEqual(extractor(text, "e2", active=replay([first]).active), [])
+
+    def test_rejects_update_cue_clipped_from_negated_sentence(self):
+        first = extract_user_facts("禁止新增依赖", "e1")[0]
+        text = "不要取消依赖禁令"
+        extractor = self.extractor([self.claim(text, supersedes=first.id, update_span="取消依赖禁令")])
+        self.assertEqual(extractor(text, "e2", active=replay([first]).active), [])
+
+    def test_rejects_invalid_keys_sources_and_spans(self):
+        text = "依赖列表保持原样"
+        for overrides in (
+            {"key": "file:modified"}, {"key": "constraint:"},
+            {"source_entry_ids": ["other"]}, {"source_entry_ids": "e2"},
+            {"spans": []}, {"spans": [text, "编造引用"]}, {"spans": "原文"},
+        ):
+            with self.subTest(overrides=overrides):
+                extractor = self.extractor([self.claim(text, **overrides)])
+                self.assertEqual(extractor(text, "e2"), [])
+
+    def test_explicit_update_reuses_key_and_current_version(self):
+        first = extract_user_facts("禁止新增依赖", "e1", ts=1.0)[0]
+        view = replay([first])
+        text = "现在允许新增依赖"
+        extractor = self.extractor([self.claim(text, supersedes=first.id, update_span="现在允许")])
+        records = extractor(text, "e2", ts=2.0, active=view.active)
+        self.assertEqual(records[0].supersedes, first.id)
+        self.assertEqual(apply_record(view, records[0]).kind, "accept")
+        self.assertEqual(view.active[first.key].value, text)
+        payload = json.loads(extractor.provider.calls[0]["messages"][1]["content"])
+        self.assertEqual(payload["active_constraints"][0]["id"], first.id)
+
+    def test_conflict_without_explicit_update_remains_contested(self):
+        first = extract_user_facts("禁止新增依赖", "e1", ts=1.0)[0]
+        view = replay([first])
+        text = "安装新的依赖"
+        records = self.extractor([self.claim(text)])(text, "e2", active=view.active)
+        self.assertEqual(apply_record(view, records[0]).kind, "contested")
+        self.assertEqual(view.active[first.key], first)
+
+    def test_rejects_wrong_or_unquoted_update_target(self):
+        first = extract_user_facts("禁止新增依赖", "e1")[0]
+        view = replay([first])
+        text = "现在允许新增依赖"
+        for overrides in (
+            {"supersedes": "wrong", "update_span": "现在允许"},
+            {"supersedes": first.id},
+            {"supersedes": first.id, "update_span": "不在原文"},
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertEqual(self.extractor([self.claim(text, **overrides)])(
+                    text, "e2", active=view.active,
+                ), [])
+
+    def test_no_constraint_or_empty_text(self):
+        extractor = self.extractor([])
+        self.assertEqual(extractor("看看函数", "e2"), [])
+        self.assertIsNone(extractor.last_error)
+        self.assertEqual(extractor(" ", "e2"), [])
+        self.assertEqual(len(extractor.provider.calls), 1)
+
+    def test_invalid_response_keeps_goal_without_inventing_constraints(self):
+        for response in ("not JSON", "{}", Response("", {}, error="offline"), RuntimeError("offline")):
+            with self.subTest(response=response):
+                extractor = LLMConstraintExtractor(FauxProvider([response]))
+                records = extractor("必须不改依赖", "e2", is_first=True)
+                self.assertEqual([r.key for r in records], ["task:goal"])
+                self.assertIsNotNone(extractor.last_error)
+
+    def test_accepts_json_fence_and_sentence_ending(self):
+        text = "不要新增依赖。"
+        value = "不要新增依赖"
+        raw = "```json\n" + json.dumps([self.claim(value)], ensure_ascii=False) + "\n```"
+        extractor = LLMConstraintExtractor(FauxProvider([raw]))
+        self.assertEqual(extractor(text, "e2")[0].value, value)
+        self.assertIsNone(extractor.last_error)
+
+    def test_skips_bad_items_and_deduplicates_valid_claims(self):
+        text = "依赖列表保持原样"
+        extractor = self.extractor([None, self.claim(text), self.claim(text)])
+        records = extractor(text, "e2")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(extractor.rejected_claims, 1)
 
 
 class PurityTest(unittest.TestCase):

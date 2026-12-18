@@ -117,6 +117,17 @@ class TurnPatch:
     messages: Sequence[ChatMessage] | None = None
 
 
+@dataclass(frozen=True)
+class LLMFailure:
+    error: Exception
+    messages: tuple[ChatMessage, ...]
+    context_messages: tuple[ChatMessage, ...]
+    tool_specs: tuple[ToolSpec, ...] = ()
+
+
+OnLLMError = Callable[
+    [LLMFailure], TurnPatch | None | Awaitable[TurnPatch | None]
+]
 TransformMessages = Callable[
     [tuple[ChatMessage, ...]],
     Sequence[ChatMessage] | Awaitable[Sequence[ChatMessage]],
@@ -150,6 +161,7 @@ class HarnessHooks:
     prepare_next_turn: PrepareNextTurn | None = None
     before_llm: BeforeLLMCheck | None = None
     after_tool_result: AfterToolResult | None = None
+    on_llm_error: OnLLMError | None = None
 
 
 def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
@@ -161,6 +173,7 @@ def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
     * ``prepare_next_turn`` applies patches sequentially; each later hook sees
       the context produced by the earlier one.
     * ``before_llm`` returns the first stop/injection decision.
+    * ``on_llm_error`` returns the first recovery patch.
     """
     ordered = tuple(hook for hook in hooks if hook is not None)
     if not ordered:
@@ -222,6 +235,16 @@ def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
             return None
         return TurnPatch(messages=current.context_messages)
 
+    async def on_llm_error(failure):
+        # 恢复由首个处理者接管，后续策略不能用原始历史覆盖已修复的上下文。
+        for hook in ordered:
+            if hook.on_llm_error is None:
+                continue
+            patch = await _maybe_await(hook.on_llm_error(failure))
+            if patch is not None and patch.messages is not None:
+                return patch
+        return None
+
     async def before_llm(context):
         for hook in ordered:
             if hook.before_llm is None:
@@ -268,6 +291,7 @@ def compose_hooks(*hooks: HarnessHooks | None) -> HarnessHooks:
         after_tool_result=(
             after_tool_result if _has("after_tool_result") else None
         ),
+        on_llm_error=on_llm_error if _has("on_llm_error") else None,
     )
 
 
@@ -544,18 +568,52 @@ class AgentHarness:
                             "gen_ai.request.model", self.model
                         )
                     try:
-                        response = await self.llm.complete(
-                            visible,
-                            tools=self._tool_specs(),
-                            model=self.model,
-                            temperature=self.temperature,
-                        )
+                        for attempt in range(2):
+                            tool_specs = tuple(self._tool_specs())
+                            try:
+                                response = await self.llm.complete(
+                                    visible,
+                                    tools=tool_specs,
+                                    model=self.model,
+                                    temperature=self.temperature,
+                                )
+                                break
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                if attempt or self.hooks.on_llm_error is None:
+                                    raise
+                                patch = await _maybe_await(
+                                    self.hooks.on_llm_error(
+                                        LLMFailure(
+                                            error=exc,
+                                            messages=tuple(state.messages),
+                                            context_messages=tuple(visible),
+                                            tool_specs=tool_specs,
+                                        )
+                                    )
+                                )
+                                if patch is None or patch.messages is None:
+                                    raise
+                                state.context_messages = list(patch.messages)
+                                if self._cancelled():
+                                    state.stop_kind = "cancel"
+                                    return await self._finish(state, "stopped", "运行已取消。")
+                                stop = await self._before_llm(state)
+                                if stop is not None:
+                                    state.stop_kind = stop.kind
+                                    if state.run_span is not None:
+                                        for key, value in stop.attributes.items():
+                                            state.run_span.set_attribute(key, value)
+                                    return await self._finish(state, stop.status, stop.error or stop.kind)
+                                visible = list(state.context_messages)
+                                if self.hooks.transform_messages is not None:
+                                    visible = list(await _maybe_await(
+                                        self.hooks.transform_messages(tuple(visible))
+                                    ))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        # TODO(memory): 上下文超限时先强制压缩再重试一次，
-                        # 判定与压缩入口见 harness.context.is_context_overflow /
-                        # CompactionPolicy.handle_overflow；需新增 HarnessHooks 字段接入。
                         llm_span.set_status(
                             "ERROR",
                             f"{type(exc).__name__}: {str(exc)[:200]}",

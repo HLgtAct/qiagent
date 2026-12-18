@@ -130,3 +130,38 @@ def validate_claim(claim: dict, entries: dict[str, Any], active: dict[str, Any])
     ):
         return Verdict("reject", f"与 tool 硬事实矛盾: active={current.value}")
     return Verdict("accept", "引用可证")
+
+
+def validate_constraint_claim(
+    claim: dict, text: str, entry_id: str, active: dict[str, Any]
+) -> Verdict:
+    key = claim.get("key")
+    if not isinstance(key, str) or not re.fullmatch(r"constraint:[\w.-]{1,64}", key):
+        return Verdict("reject", "非法约束 key")
+    if claim.get("source_entry_ids") != [entry_id]:
+        return Verdict("reject", "约束必须来自本次用户消息")
+    value = claim.get("value")
+    spans = claim.get("spans")
+    if not isinstance(value, str) or not value.strip() or value not in text:
+        return Verdict("reject", "约束值必须是用户原文，不接受模型改写")
+    sentences = {sentence.strip() for sentence in re.split(r"[。！？!?；;\n]+", text) if sentence.strip()}
+    if value.rstrip("。！？!?；;").strip() not in sentences:
+        return Verdict("reject", "引用必须保留完整句的否定与条件，不能截取子串")
+    if not isinstance(spans, list) or value not in spans:
+        return Verdict("reject", "引用必须包含完整约束值")
+    if any(not isinstance(span, str) or not span.strip() or span not in text for span in spans):
+        return Verdict("reject", "引用在用户原文中无据")
+    supersedes = claim.get("supersedes")
+    if supersedes is not None:
+        current = active.get(key)
+        if current is None or supersedes != current.id:
+            return Verdict("reject", "更新目标不是该约束的当前版本")
+        update_span = claim.get("update_span")
+        if not isinstance(update_span, str) or not update_span.strip() or not value.startswith(update_span):
+            return Verdict("reject", "缺少明确改写约束的原文引用")
+        if not re.match(
+            r"^(?:现在(?:允许|可以)|(?:请)?(?:解除|取消|改为|改成|换成)|不再(?:要求|限制|禁止)|no longer\b|now (?:allow|permit)\b)",
+            update_span, re.I,
+        ):
+            return Verdict("reject", "普通请求不能自动解除已有约束")
+    return Verdict("accept", "用户原文引用可证")
