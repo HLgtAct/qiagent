@@ -148,6 +148,23 @@ class ToolAccessAssemblyTest(unittest.TestCase):
                 _agent("echo", "write"), _principal("reader"), registry, policy
             )
 
+    def test_runtime_subagent_requires_an_explicit_role_grant(self):
+        agent = _agent("subagent")
+        with self.assertRaises(ToolAccessError):
+            assemble_tools(agent, _principal("reader"), _registry(), ToolAccessPolicy())
+        policy = ToolAccessPolicy(roles={"reader": frozenset({"subagent"})})
+        self.assertEqual(assemble_tools(agent, _principal("reader"), _registry(), policy), {})
+
+    def test_preflight_also_denies_ungranted_subagent(self):
+        agents = AgentRegistry()
+        agents.register(_agent("subagent"))
+        outcome = resolve_launch_contract(
+            agent="echoer", registry=agents, tool_registry=_registry(),
+            config=RuntimeConfig(tool_access=ToolAccessPolicy()),
+            principal=_principal("reader"),
+        )
+        self.assertEqual(outcome.code, "tool_not_granted")
+
     def test_empty_policy_grants_nothing(self):
         with self.assertRaises(ToolAccessError):
             assemble_tools(

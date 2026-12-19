@@ -13,7 +13,7 @@ import asyncio
 import hashlib
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
@@ -100,6 +100,7 @@ class ToolIntentJournal:
         arguments: Mapping[str, Any],
         *,
         include_terminal: bool = False,
+        exclude_call_ids: Collection[str] = (),
     ) -> ToolIntent | None:
         """Find a prior intent when a restarted model changed the call id.
 
@@ -115,6 +116,8 @@ class ToolIntentJournal:
             eligible |= {"committed", "reconciled", "failed"}
         target = _canonical_arguments(arguments)
         for intent in await self.repository.list_intents(turn_id):
+            if intent.tool_call_id in exclude_call_ids:
+                continue
             if intent.status not in eligible:
                 continue
             if intent.tool_name != tool_name:
@@ -329,8 +332,9 @@ class JournaledToolExecutor:
         self.match_terminal_by_args = match_terminal_by_args
         self.emit = emit
         self.is_cancelled = is_cancelled
-        self._step_seq = 0
-        self._step_lock = asyncio.Lock()
+        self._step_seq: int | None = None
+        self._intent_lock = asyncio.Lock()
+        self._intent_aliases: dict[str, str] = {}
 
     def specs(self) -> list[ToolSpec]:
         return list(self.base.specs())
@@ -338,73 +342,70 @@ class JournaledToolExecutor:
     async def execute(
         self, call: ToolCall, context: HarnessToolContext
     ) -> HarnessToolResult:
-        if self.flags.cancel_requested or self.flags.lease_lost:
+        if await self._is_cancelled(context):
             return self._cancelled_result(call)
-        if self.is_cancelled is not None:
-            try:
-                if await self.is_cancelled():
-                    return self._cancelled_result(call)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                pass
-        intent = await self.journal.get(self.turn_id, call.id)
-        if intent is None:
-            intent = await self.journal.find_resumable(
-                self.turn_id,
-                call.name,
-                call.arguments,
-                include_terminal=self.match_terminal_by_args,
-            )
-        if intent is not None:
-            decision = await self.journal.decide(intent, self.reconciler)
-            if decision.action == "replay":
-                self.flags.replayed_intents += 1
-                await self._emit(
-                    "tool.intent.replayed",
-                    {"intent": intent.to_dict()},
-                )
+        if self._side_effect(call.name) != "read_only":
+            if self.flags.awaiting_human:
                 return HarnessToolResult(
-                    content=decision.content or (intent.result_content or ""),
-                    is_error=intent.is_error,
+                    content="存在未确认的副作用，未执行新的写入。", is_error=True, terminate=True,
                 )
-            if decision.action == "wait_human":
-                await self._best_effort(
-                    self.journal.mark_uncertain(
-                        intent, self.epoch, decision.reason
-                    )
-                )
-                self._mark_awaiting(intent)
-                await self._emit(
-                    "tool.intent.uncertain",
-                    {"intent": intent.to_dict(), "reason": decision.reason},
-                )
+            for pending in await self.journal.list(self.turn_id):
+                if pending.side_effect_level != "side_effect_write" or pending.status not in ("failed", "uncertain"):
+                    continue
+                if pending.tool_name == call.name and (
+                    _canonical_arguments(pending.arguments) == _canonical_arguments(call.arguments)
+                ):
+                    continue
+                self._mark_awaiting(pending)
                 return HarnessToolResult(
-                    content=(
-                        f"工具 {call.name} 的副作用状态无法确认，"
-                        f"已暂停等待人工核对（幂等键 "
-                        f"{intent.idempotency_key[:12]}…）。"
-                    ),
-                    is_error=True,
+                    content="存在未确认的副作用，未执行新的写入。", is_error=True, terminate=True,
                 )
-            if intent.status in ("failed", "uncertain", "dispatched"):
-                await self._best_effort(
-                    self.journal.reset_for_retry(
-                        intent, self.epoch, decision.reason
+        try:
+            intent = await self._get_or_plan(call)
+        except StaleEpochError as exc:
+            self._lease_lost(exc)
+            return self._stale_result(call)
+        decision = await self.journal.decide(intent, self.reconciler)
+        if decision.action == "replay":
+            if intent.status not in ("committed", "reconciled"):
+                try:
+                    await self.journal.reconcile(
+                        intent, self.epoch, content=decision.content,
+                        external_ref_id=decision.external_ref_id,
+                        note=decision.reason,
                     )
-                )
-        else:
-            step_seq = await self._next_step()
-            intent = await self.journal.plan(
-                thread_id=self.thread_id,
-                turn_id=self.turn_id,
-                epoch=self.epoch,
-                tool_call_id=call.id,
-                step_seq=step_seq,
-                tool_name=call.name,
-                arguments=call.arguments,
-                side_effect_level=self._side_effect(call.name),
+                except StaleEpochError as exc:
+                    self._lease_lost(exc)
+                    return self._stale_result(call)
+            self.flags.replayed_intents += 1
+            await self._emit("tool.intent.replayed", {"intent": intent.to_dict()})
+            return HarnessToolResult(
+                content=decision.content,
+                is_error=intent.is_error,
             )
+        if decision.action == "wait_human":
+            await self._best_effort(
+                self.journal.mark_uncertain(intent, self.epoch, decision.reason)
+            )
+            self._mark_awaiting(intent)
+            await self._emit(
+                "tool.intent.uncertain",
+                {"intent": intent.to_dict(), "reason": decision.reason},
+            )
+            return HarnessToolResult(
+                content=(
+                    f"工具 {call.name} 的副作用状态无法确认，"
+                    f"已暂停等待人工核对（幂等键 "
+                    f"{intent.idempotency_key[:12]}…）。"
+                ),
+                is_error=True,
+            )
+        if intent.status in ("failed", "uncertain", "dispatched"):
+            await self._best_effort(
+                self.journal.reset_for_retry(intent, self.epoch, decision.reason)
+            )
+        if await self._is_cancelled(context):
+            return self._cancelled_result(call)
 
         try:
             await self.journal.mark_dispatched(intent, self.epoch)
@@ -412,6 +413,8 @@ class JournaledToolExecutor:
             self._lease_lost(exc)
             return self._stale_result(call)
         await self._emit("tool.intent", {"intent": intent.to_dict()})
+        if await self._is_cancelled(context):
+            return self._cancelled_result(call)
 
         scoped_context = replace(
             context,
@@ -435,6 +438,7 @@ class JournaledToolExecutor:
                     intent, self.epoch, "cancelled while dispatched"
                 )
             )
+            self._release_intent(intent)
             raise
         except StaleEpochError as exc:
             self._lease_lost(exc)
@@ -445,6 +449,7 @@ class JournaledToolExecutor:
                     intent, self.epoch, f"{type(exc).__name__}: {str(exc)[:300]}"
                 )
             )
+            self._release_intent(intent)
             raise
 
         details = getattr(result, "details", None)
@@ -473,10 +478,57 @@ class JournaledToolExecutor:
     def _side_effect(self, tool_name: str) -> SideEffectLevel:
         return self.side_effects.get(tool_name, self.default_side_effect)
 
-    async def _next_step(self) -> int:
-        async with self._step_lock:
-            self._step_seq += 1
-            return self._step_seq
+    async def _get_or_plan(self, call: ToolCall) -> ToolIntent:
+        async with self._intent_lock:
+            if self._step_seq is None:
+                intents = await self.journal.list(self.turn_id)
+                self._step_seq = max((intent.step_seq for intent in intents), default=0)
+            intent = await self.journal.get(
+                self.turn_id, self._intent_aliases.get(call.id, call.id)
+            )
+            if intent is None:
+                intent = await self.journal.find_resumable(
+                    self.turn_id, call.name, call.arguments,
+                    include_terminal=self.match_terminal_by_args,
+                    exclude_call_ids=tuple(self._intent_aliases.values()),
+                )
+            if intent is not None:
+                if intent.tool_name != call.name or (
+                    _canonical_arguments(intent.arguments)
+                    != _canonical_arguments(call.arguments)
+                ):
+                    raise ValueError(f"tool call id {call.id!r} was reused with a different request")
+            else:
+                self._step_seq += 1
+                intent = await self.journal.plan(
+                    thread_id=self.thread_id, turn_id=self.turn_id, epoch=self.epoch,
+                    tool_call_id=call.id, step_seq=self._step_seq,
+                    tool_name=call.name, arguments=call.arguments,
+                    side_effect_level=self._side_effect(call.name),
+                )
+            # 同一历史意图只能由一个新 call id 认领，不能吞掉合法的重复调用。
+            self._intent_aliases[call.id] = intent.tool_call_id
+            return intent
+
+    def _release_intent(self, intent: ToolIntent) -> None:
+        self._intent_aliases = {
+            alias: original for alias, original in self._intent_aliases.items()
+            if original != intent.tool_call_id
+        }
+
+    async def _is_cancelled(self, context: HarnessToolContext) -> bool:
+        if self.flags.cancel_requested or self.flags.lease_lost:
+            return True
+        if context.cancel_event is not None and context.cancel_event.is_set():
+            return True
+        if self.is_cancelled is not None:
+            try:
+                return await self.is_cancelled()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return False
 
     def _mark_awaiting(self, intent: ToolIntent) -> None:
         if intent.tool_call_id not in self.flags.awaiting_human:

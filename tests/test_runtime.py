@@ -3,6 +3,8 @@
 import asyncio
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from observability.tracing import MemorySpanSink, SpanExporter, set_default_exporter
 
@@ -402,6 +404,57 @@ class DeadlineTest(unittest.TestCase):
         child = deadline.child(1)
         self.assertLess(child.remaining(), deadline.remaining())
         self.assertTrue(Deadline.after(0).expired())
+
+
+class WorkspaceSearchTest(unittest.TestCase):
+    def test_walked_files_are_checked_against_workspace_boundary(self):
+        from muti_agent.runtime.workspace_tools import _search_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            outside = root / "outside.txt"
+            outside.write_text("boundary-marker", encoding="utf-8")
+            link = workspace / "link.txt"
+            link.write_text("boundary-marker", encoding="utf-8")
+            resolve = Path.resolve
+
+            def resolve_link(path, *args, **kwargs):
+                return outside if path == link else resolve(path, *args, **kwargs)
+
+            with patch.object(Path, "resolve", resolve_link):
+                result = _search_text(workspace, "boundary-marker", ".", "", 20)
+            self.assertEqual(result, "no hits for 'boundary-marker'")
+
+    def test_search_stops_walking_after_hit_limit(self):
+        from muti_agent.runtime.workspace_tools import _search_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            file = root / "one.txt"
+            file.write_text("marker", encoding="utf-8")
+
+            def files(_):
+                yield file
+                raise AssertionError("search eagerly exhausted the directory walk")
+
+            with patch("muti_agent.runtime.workspace_tools._walk_files", files):
+                result = _search_text(root, "marker", ".", "", 1)
+            self.assertIn("one.txt:1: marker", result)
+
+    def test_skipped_directories_are_pruned_before_descent(self):
+        from muti_agent.runtime.workspace_tools import _walk_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            skipped = root / "node_modules"
+            skipped.mkdir()
+            (skipped / "ignored.txt").write_text("marker", encoding="utf-8")
+            kept = root / "kept.txt"
+            kept.write_text("marker", encoding="utf-8")
+            with patch.object(Path, "rglob", side_effect=AssertionError("unpruned recursive walk")):
+                self.assertEqual(list(_walk_files(root)), [kept])
 
 
 class HarnessAdoptionTest(unittest.IsolatedAsyncioTestCase):

@@ -83,11 +83,9 @@ def resolve_launch_contract(
         )
 
     if principal is not None and config.tool_access is not None:
-        if SKILL_SCRIPT_TOOL in definition.tools:
-            declared_tools.append(SKILL_SCRIPT_TOOL)
         denied_tools = [
             name
-            for name in declared_tools
+            for name in definition.tools
             if not config.tool_access.allows(principal, name)
         ]
         if denied_tools:

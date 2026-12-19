@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -229,15 +230,16 @@ def _search_text(
         raise ValueError("keyword is required")
     max_hits = max(1, min(max_hits, _MAX_HITS))
     target = _resolve(base, raw)
-    files = [target] if target.is_file() else list(_walk_files(target))
+    files = (target,) if target.is_file() else _walk_files(target)
     wanted = suffix if not suffix or suffix.startswith(".") else f".{suffix}"
     hits: list[str] = []
     for file in files:
         if wanted and file.suffix != wanted:
             continue
         try:
-            text = file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            resolved = _resolve(base, str(file))
+            text = resolved.read_text(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
             continue
         if len(text) > 2_000_000:
             continue
@@ -252,11 +254,16 @@ def _search_text(
 
 
 def _walk_files(root: Path):
-    for path in root.rglob("*"):
-        if any(part in _SKIP_DIRS for part in path.parts):
-            continue
-        if path.is_file():
-            yield path
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [
+            name for name in dirs
+            if name not in _SKIP_DIRS
+            and not (Path(directory) / name).is_symlink()
+        ]
+        for name in files:
+            path = Path(directory) / name
+            if path.is_file():
+                yield path
 
 
 def _list_symbols(base: Path, raw: str) -> str:

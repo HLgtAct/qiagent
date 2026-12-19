@@ -273,6 +273,159 @@ class IntentLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored.attempt_count, 2)
 
 
+class IntentIsolationTest(unittest.IsolatedAsyncioTestCase):
+    async def _executor(self, tools, **kwargs):
+        runner, repository, _ = _runner(ScriptedLLM(responses=[]))
+        session = await runner.create_session()
+        thread = await runner.create_thread(session.session_id)
+        turn = await runner.submit(thread.thread_id, "test intent isolation")
+        executor = JournaledToolExecutor(
+            tools, runner.journal, thread_id=thread.thread_id,
+            turn_id=turn.turn_id, epoch=turn.epoch, **kwargs,
+        )
+        context = HarnessToolContext(run_id="r", trace_id="t", turn=1, tool_call_id="c1")
+        return executor, repository, turn, context
+
+    async def test_identical_new_calls_are_not_deduplicated(self):
+        calls = []
+        executor, repository, turn, context = await self._executor(
+            _echo_executor(calls), match_terminal_by_args=True,
+        )
+        await executor.execute(_tool_call("c1"), context)
+        await executor.execute(_tool_call("c2"), context)
+        self.assertEqual(len(calls), 2)
+        intents = await repository.list_intents(turn.turn_id)
+        self.assertEqual([intent.tool_call_id for intent in intents], ["c1", "c2"])
+        self.assertNotEqual(intents[0].idempotency_key, intents[1].idempotency_key)
+
+    async def test_parallel_identical_calls_have_separate_intents(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        tools = FunctionToolExecutor()
+        keys = []
+
+        async def echo(arguments, context):
+            keys.append(context.metadata["qiagent.idempotency_key"])
+            entered.set()
+            await release.wait()
+            return "ok"
+
+        tools.register(name="echo", description="echo", parameters={}, handler=echo)
+        executor, repository, turn, context = await self._executor(tools)
+        first = asyncio.create_task(executor.execute(_tool_call("c1"), context))
+        self.addAsyncCleanup(asyncio.gather, first, return_exceptions=True)
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            second = asyncio.create_task(executor.execute(_tool_call("c2"), context))
+            release.set()
+            await asyncio.gather(first, second)
+        finally:
+            release.set()
+        self.assertEqual(len(set(keys)), 2)
+        self.assertEqual(len(await repository.list_intents(turn.turn_id)), 2)
+
+    async def test_recovery_intent_is_claimed_only_once(self):
+        calls = []
+        executor, repository, turn, context = await self._executor(
+            _echo_executor(calls), match_terminal_by_args=True,
+        )
+        intent = await executor.journal.plan(
+            thread_id=executor.thread_id, turn_id=turn.turn_id, epoch=turn.epoch,
+            tool_call_id="old", step_seq=1, tool_name="echo",
+            arguments={"q": "probe"}, side_effect_level="read_only",
+        )
+        await executor.journal.commit(intent, turn.epoch, "cached")
+        replay = await executor.execute(_tool_call("new1"), context)
+        again = await executor.execute(_tool_call("new1"), context)
+        fresh = await executor.execute(_tool_call("new2"), context)
+        self.assertEqual(replay.content, "cached")
+        self.assertEqual(again.content, "cached")
+        self.assertEqual(fresh.content, "echo:probe")
+        self.assertEqual(len(calls), 1)
+
+    async def test_reused_call_id_cannot_replay_another_request(self):
+        calls = []
+        executor, _, _, context = await self._executor(_echo_executor(calls))
+        await executor.execute(_tool_call("c1"), context)
+        with self.assertRaises(ValueError):
+            await executor.execute(ToolCall("c1", "echo", {"q": "different"}), context)
+        self.assertEqual(len(calls), 1)
+
+    async def test_failed_write_retry_reconciles_and_persists_the_result(self):
+        calls = []
+        executor, repository, turn, context = await self._executor(
+            _failing_executor(calls, timeout=False), match_terminal_by_args=True,
+            side_effects={"send": "side_effect_write"}, reconciler=_AppliedReconciler(),
+        )
+        with self.assertRaises(RuntimeError):
+            await executor.execute(ToolCall("c1", "send", {}), context)
+        result = await executor.execute(ToolCall("c2", "send", {}), context)
+        self.assertEqual(result.content, "downstream confirmed the send")
+        self.assertEqual(len(calls), 1)
+        intent = await repository.load_intent(turn.turn_id, "c1")
+        self.assertEqual(intent.status, "reconciled")
+        self.assertEqual(intent.external_ref_id, "mail-1")
+
+    async def test_uncertain_write_blocks_different_write_arguments(self):
+        calls = []
+        executor, _, _, context = await self._executor(
+            _failing_executor(calls, timeout=False), match_terminal_by_args=True,
+            side_effects={"send": "side_effect_write"},
+        )
+        with self.assertRaises(RuntimeError):
+            await executor.execute(ToolCall("c1", "send", {}), context)
+        result = await executor.execute(ToolCall("c2", "send", {"to": "another"}), context)
+        self.assertTrue(result.is_error)
+        self.assertTrue(result.terminate)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(executor.flags.awaiting_human, ["c1"])
+
+    async def test_cancellation_from_intent_observer_prevents_dispatch(self):
+        calls = []
+        cancel_event = asyncio.Event()
+
+        async def emit(kind, payload):
+            if kind == "tool.intent":
+                cancel_event.set()
+
+        executor, _, _, context = await self._executor(_echo_executor(calls), emit=emit)
+        context = HarnessToolContext(
+            run_id=context.run_id, trace_id=context.trace_id, turn=1,
+            tool_call_id="c1", cancel_event=cancel_event,
+        )
+        result = await executor.execute(_tool_call(), context)
+        self.assertTrue(result.is_error)
+        self.assertEqual(calls, [])
+
+    async def test_cancellation_during_reconciliation_prevents_retry(self):
+        calls = []
+        cancelled = False
+
+        class CancelThenNotApplied:
+            async def reconcile(self, intent):
+                nonlocal cancelled
+                cancelled = True
+                return Reconciliation("not_applied")
+
+        async def is_cancelled():
+            return cancelled
+
+        executor, _, turn, context = await self._executor(
+            _echo_executor(calls), reconciler=CancelThenNotApplied(),
+            is_cancelled=is_cancelled,
+        )
+        intent = await executor.journal.plan(
+            thread_id=executor.thread_id, turn_id=turn.turn_id, epoch=turn.epoch,
+            tool_call_id="old", step_seq=1, tool_name="echo",
+            arguments={"q": "probe"}, side_effect_level="side_effect_write",
+        )
+        await executor.journal.mark_dispatched(intent, turn.epoch)
+        result = await executor.execute(_tool_call("new"), context)
+        self.assertTrue(result.is_error)
+        self.assertTrue(result.terminate)
+        self.assertEqual(calls, [])
+
+
 class RecoveryTest(unittest.IsolatedAsyncioTestCase):
     async def test_dispatched_side_effect_is_reconciled_not_retried(self):
         sent: list = []

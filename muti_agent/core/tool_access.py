@@ -88,8 +88,7 @@ def resolve_tools(
     if unknown:
         raise ToolAccessError(f"{owner} 声明了未注册工具：{', '.join(unknown)}")
     if policy is not None:
-        checked = declared + ([SKILL_SCRIPT_TOOL] if SKILL_SCRIPT_TOOL in names else [])
-        denied = [name for name in checked if not policy.allows(principal, name)]
+        denied = [name for name in sorted(set(names)) if not policy.allows(principal, name)]
         if denied:
             raise ToolAccessError(f"{owner} 声明了角色越权工具：{', '.join(denied)}")
     return {name: registry.get(name) for name in declared}
