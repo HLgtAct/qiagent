@@ -20,8 +20,10 @@ from ..core.models import Principal, ToolCall, Usage, UserRequest
 from ..core.state import SharedState
 from ..core.storage import InMemoryArtifactStore
 from ..core.tools import ToolRegistry
+from ..rag import InMemoryDocumentRetriever, load_documents
 from ..skills import RUN_SKILL_SCRIPT_TOOL, SkillRegistry, load_skills
 from .direct import DirectOrchestrator
+from .rag_tools import RAG_SEARCH_TOOL, build_rag_search_tool
 from .tracing import ObservabilityTracer
 from .workspace_tools import build_workspace_tools
 
@@ -142,6 +144,10 @@ def build_demo():
     tools = ToolRegistry()
     for tool in build_workspace_tools(REPO_ROOT):
         tools.register(tool)
+    documents = load_documents(REPO_ROOT, (
+        "agents/researcher.md", "skills/evidence-research/SKILL.md",
+    ))
+    tools.register(build_rag_search_tool(InMemoryDocumentRetriever(documents)))
 
     # apply_patch is not wired in the demo, but skills may legitimately reference it.
     loaded = load_skills(
@@ -164,6 +170,7 @@ def build_demo():
         events=EventBus(),
         store=InMemoryArtifactStore(),
         state=SharedState(),
+        main_tools=(RAG_SEARCH_TOOL,),
         skill_registry=SkillRegistry(loaded.skills),
     )
     return orchestrator, exporter, sink
