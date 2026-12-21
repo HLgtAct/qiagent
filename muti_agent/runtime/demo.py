@@ -6,6 +6,7 @@ read-only workspace tool, and the parent synthesizes both envelopes.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from ..core.tools import ToolRegistry
 from ..rag import InMemoryDocumentRetriever, load_documents
 from ..skills import RUN_SKILL_SCRIPT_TOOL, SkillRegistry, load_skills
 from .direct import DirectOrchestrator
+from .docker_python_tool import SANDBOX_PYTHON_TOOL, build_docker_python_tool
 from .rag_tools import RAG_SEARCH_TOOL, build_rag_search_tool
 from .tracing import ObservabilityTracer
 from .workspace_tools import build_workspace_tools
@@ -42,6 +44,16 @@ class DemoLLM:
         system = messages[0].content
         if "You are the main agent" in system:
             self.calls["main"] += 1
+            if any(tool.name == SANDBOX_PYTHON_TOOL for tool in tools):
+                if self.calls["main"] == 1:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=(ToolCall(
+                            id="d-sandbox", name=SANDBOX_PYTHON_TOOL,
+                            arguments={"code": "print(sum(range(1, 11)))"},
+                        ),),
+                    )
+                return LLMResponse(content=messages[-1].content)
             if self.calls["main"] == 1:
                 return LLMResponse(
                     content="",
@@ -136,7 +148,7 @@ class DemoLLM:
         raise AssertionError(f"unexpected prompt: {system[:80]}")
 
 
-def build_demo():
+def build_demo(*, sandbox_image: str | None = None):
     registry = AgentRegistry()
     for agent in load_builtin_agents().agents:
         registry.register(agent)
@@ -148,6 +160,10 @@ def build_demo():
         "agents/researcher.md", "skills/evidence-research/SKILL.md",
     ))
     tools.register(build_rag_search_tool(InMemoryDocumentRetriever(documents)))
+    main_tools = (RAG_SEARCH_TOOL,)
+    if sandbox_image is not None:
+        tools.register(build_docker_python_tool(sandbox_image))
+        main_tools += (SANDBOX_PYTHON_TOOL,)
 
     # apply_patch is not wired in the demo, but skills may legitimately reference it.
     loaded = load_skills(
@@ -170,37 +186,51 @@ def build_demo():
         events=EventBus(),
         store=InMemoryArtifactStore(),
         state=SharedState(),
-        main_tools=(RAG_SEARCH_TOOL,),
+        main_tools=main_tools,
         skill_registry=SkillRegistry(loaded.skills),
     )
     return orchestrator, exporter, sink
 
 
-async def main() -> None:
-    orchestrator, exporter, sink = build_demo()
-    response = await orchestrator.handle(
-        UserRequest(
-            text="并行检查 scout 的职责与 reviewer 的失败语义",
-            session_id="demo-session",
-            principal=Principal(
-                user_id="demo", roles=frozenset({"analyst"})
-            ),
+async def main(*, sandbox_image: str | None = None) -> int:
+    orchestrator, exporter, sink = build_demo(sandbox_image=sandbox_image)
+    try:
+        response = await orchestrator.handle(
+            UserRequest(
+                text=(
+                    "在沙箱中计算 1 到 10 的和" if sandbox_image is not None
+                    else "并行检查 scout 的职责与 reviewer 的失败语义"
+                ),
+                session_id="demo-session",
+                principal=Principal(user_id="demo", roles=frozenset({"analyst"})),
+            )
         )
-    )
-    print("status:", response.execution_status, response.status)
+    finally:
+        await exporter.aclose()
+    sandbox_status = None
+    if sandbox_image is None:
+        print("status:", response.execution_status, response.status)
+    else:
+        sandbox_status = next((
+            span.attributes["sandbox.status"] for span in sink.spans
+            if "sandbox.status" in span.attributes
+        ), "not_run")
+        print("sandbox:", sandbox_status)
     print("answer:")
     print(response.text)
     print("\nresults:")
     for result in response.results:
         print(result.to_json())
-    await exporter.aclose()
     print("\nspans:")
     for span in sorted(sink.spans, key=lambda item: item.start_time):
         print(
             f"  {span.span_type:6} {span.name:16} "
             f"{span.status:8} parent={span.parent_span_id}"
         )
+    return int(sandbox_status not in (None, "ok"))
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sandbox-image", help="已存在于 Docker 中的可信 Linux Python 镜像")
+    raise SystemExit(asyncio.run(main(sandbox_image=parser.parse_args().sandbox_image)))
