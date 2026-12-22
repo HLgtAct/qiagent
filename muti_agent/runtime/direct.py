@@ -64,6 +64,13 @@ from .tracing import NoopTracer
 logger = logging.getLogger(__name__)
 
 
+def _attach_failure_metadata(exc: BaseException, **metadata: Any) -> None:
+    try:
+        setattr(exc, "failure_metadata", metadata)
+    except Exception:
+        pass
+
+
 @dataclass
 class DirectResponse:
     text: str
@@ -178,8 +185,8 @@ class _MainToolExecutor:
                 self._fail_interrupted(attempt, agent)
             raise
         except Exception as exc:
+            uncertain = agent.acceptance_role == "writer"
             if attempt.result is None:
-                uncertain = agent.acceptance_role == "writer"
                 if uncertain:
                     self.ledger.uncertain_side_effect = True
                 attempt.result = SubAgentResult.failure(
@@ -187,6 +194,13 @@ class _MainToolExecutor:
                     "SIDE_EFFECT_UNCERTAIN" if uncertain else "DISPATCH_ERROR",
                     agent=agent.name, trace_id=self.trace_id,
                 )
+            _attach_failure_metadata(
+                exc,
+                stage="dispatch",
+                error_code="SIDE_EFFECT_UNCERTAIN" if uncertain else "DISPATCH_ERROR",
+                side_effect_state="uncertain" if uncertain else None,
+                agent_name=agent.name,
+            )
             raise
 
     def _fail_interrupted(self, attempt: TaskAttempt, agent: AgentDefinition) -> None:
@@ -211,7 +225,15 @@ class _MainToolExecutor:
                 message, code, agent=agent.name, trace_id=self.trace_id,
                 child_status="invalid_request",
             )
-            return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
+            return HarnessToolResult(
+                content=attempt.result.to_json(), is_error=True,
+                attributes={
+                    "failure.error_code": code,
+                    "failure.side_effect_state": (
+                        "uncertain" if code == "SIDE_EFFECT_UNCERTAIN" else "none"
+                    ),
+                },
+            )
 
         if attempt.result is not None:
             return HarnessToolResult(content=attempt.result.to_json(), is_error=True)
@@ -287,7 +309,14 @@ class _MainToolExecutor:
         attempt.run_id = result.run_id
         if result.error_code == "SIDE_EFFECT_UNCERTAIN":
             self.ledger.uncertain_side_effect = True
-        return HarnessToolResult(content=result.to_json(), is_error=not result.is_complete, attributes=hydration_attributes)
+        attributes = dict(hydration_attributes)
+        if not result.is_complete:
+            attributes.setdefault(
+                "failure.error_code", result.error_code or "SUB_AGENT_FAILED"
+            )
+            if result.error_code == "SIDE_EFFECT_UNCERTAIN":
+                attributes.setdefault("failure.side_effect_state", "uncertain")
+        return HarnessToolResult(content=result.to_json(), is_error=not result.is_complete, attributes=attributes)
 
     def _accept_dispatch(
         self, call: ToolCall, context: HarnessToolContext
@@ -326,15 +355,38 @@ class _MainToolExecutor:
         context: HarnessToolContext,
     ) -> HarnessToolResult:
         if tool.mutation and self.ledger.uncertain_side_effect:
-            return HarnessToolResult(content="存在未确认副作用，禁止继续写入。", is_error=True)
+            return HarnessToolResult(
+                content="存在未确认副作用，禁止继续写入。",
+                is_error=True,
+                attributes={
+                    "failure.error_code": "SIDE_EFFECT_UNCERTAIN",
+                    "failure.side_effect_state": "uncertain",
+                    "failure.retryable": False,
+                },
+            )
         guard = self.orchestrator._authority_guard(tool)
         if guard is not None:
-            return HarnessToolResult(content=guard, is_error=True)
+            return HarnessToolResult(
+                content=guard,
+                is_error=True,
+                attributes={
+                    "failure.error_code": "AUTHORITY_DENIED",
+                    "failure.retryable": False,
+                },
+            )
         try:
             outcome = await tool.run(call.arguments, self._tool_context(context))
-        except (Exception, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
             if tool.mutation:
                 self.ledger.uncertain_side_effect = True
+            _attach_failure_metadata(
+                exc,
+                stage="tool",
+                error_code=(
+                    "SIDE_EFFECT_UNCERTAIN" if tool.mutation else "TOOL_EXCEPTION"
+                ),
+                side_effect_state="uncertain" if tool.mutation else "none",
+            )
             raise
         if getattr(outcome, "attributes", {}).get("tool.side_effect_uncertain"):
             self.ledger.uncertain_side_effect = True

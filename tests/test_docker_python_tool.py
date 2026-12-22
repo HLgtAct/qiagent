@@ -85,6 +85,31 @@ class DockerPythonToolTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.is_error)
         self.assertEqual(result.exit_code, 7)
         self.assertIn("ValueError", result.content)
+        self.assertEqual(result.attributes["failure.error_code"], "SANDBOX_EXECUTION_FAILED")
+        self.assertEqual(result.attributes["failure.message"], "ValueError")
+
+    async def test_traceback_failure_is_parsed_into_structured_attributes(self):
+        output = (
+            b"Traceback (most recent call last):\n"
+            b'  File "<string>", line 1, in <module>\n'
+            b"    exec(...)\n"
+            b'  File "<sandbox>", line 2, in <module>\n'
+            b"ZeroDivisionError: division by zero\n"
+        )
+        self.spawn.side_effect = [DockerProcess(), DockerProcess(output, 1), DockerProcess()]
+        result = await self.tool.run({"code": "x = 1\nprint(1/0)"}, None)
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.attributes["failure.stage"], "sandbox")
+        self.assertEqual(result.attributes["failure.error_code"], "SANDBOX_EXECUTION_FAILED")
+        self.assertEqual(result.attributes["failure.exception_type"], "ZeroDivisionError")
+        self.assertEqual(result.attributes["failure.message"], "ZeroDivisionError: division by zero")
+        self.assertEqual(
+            result.attributes["failure.stack_frames"],
+            [{"file": "<sandbox>", "line": 2, "function": "<module>"}],
+        )
+        self.assertEqual(result.attributes["sandbox.failing_line_number"], 2)
+        self.assertEqual(result.attributes["sandbox.failing_line"], "print(1/0)")
+        self.assertEqual(result.attributes["failure.side_effect_state"], "none")
 
     async def test_output_overflow_kills_client_and_removes_container(self):
         start = DockerProcess(b"x" * (sandbox._MAX_OUTPUT_BYTES + 1), None)

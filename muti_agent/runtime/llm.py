@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 
 from ..core.llm import LLMProvider, LLMResponse
 from ..core.models import ChatMessage, ToolSpec
-from .errors import ErrorDecision, ErrorKind, classify_exception
+from ..core.errors import ErrorDecision, ErrorKind, classify_exception
 
 Sleeper = Callable[[float], Awaitable[None]]
 

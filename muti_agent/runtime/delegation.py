@@ -18,7 +18,7 @@ from ..core.models import (
 from ..core.ports import Tracer
 from ..core.tools import ToolContext, ToolResult, validate_arguments
 from .deadline import Deadline
-from .errors import classify_exception
+from ..core.errors import classify_exception
 
 
 class ChildDispatcher(Protocol):

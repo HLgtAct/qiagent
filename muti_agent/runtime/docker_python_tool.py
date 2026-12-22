@@ -5,7 +5,10 @@ import base64
 import logging
 import os
 import shutil
+from collections.abc import Mapping
 from uuid import uuid4
+
+from observability.failures import parse_sandbox_traceback
 
 from ..core.tools import FunctionTool, ToolResult
 
@@ -14,6 +17,15 @@ _MAX_CODE_BYTES = 64 * 1024
 _MAX_OUTPUT_BYTES = 8 * 1024
 _EXECUTION_TIMEOUT = 10.0
 _CLEANUP_TIMEOUT = 5.0
+_SANDBOX_ERROR_CODES = {
+    "invalid_code": "SANDBOX_INVALID_CODE",
+    "docker_unavailable": "SANDBOX_DOCKER_UNAVAILABLE",
+    "create_failed": "SANDBOX_CREATE_FAILED",
+    "execution_failed": "SANDBOX_EXECUTION_FAILED",
+    "timeout": "SANDBOX_TIMEOUT",
+    "output_limit": "SANDBOX_OUTPUT_LIMIT",
+    "cleanup_failed": "SANDBOX_CLEANUP_FAILED",
+}
 _LAUNCHER = (
     "import base64, sys; "
     "source = base64.b64decode(sys.stdin.buffer.readline()); "
@@ -82,7 +94,32 @@ def build_docker_python_tool(image: str) -> FunctionTool:
                         if truncated:
                             result = _result("output_limit", f"沙箱输出超过 {_MAX_OUTPUT_BYTES} 字节，已停止执行。\n{text}")
                         elif exit_code != 0:
-                            result = _result("execution_failed", f"沙箱以状态码 {exit_code} 退出。\n{text}", exit_code)
+                            attributes: dict[str, object] = {}
+                            parsed = parse_sandbox_traceback(text, code)
+                            if parsed is not None:
+                                if parsed.exception_type:
+                                    attributes["failure.exception_type"] = parsed.exception_type
+                                    message = parsed.message or ""
+                                    attributes["failure.message"] = (
+                                        f"{parsed.exception_type}: {message}"
+                                        if message else parsed.exception_type
+                                    )
+                                if parsed.frames:
+                                    attributes["failure.stack_frames"] = [
+                                        frame.model_dump() for frame in parsed.frames
+                                    ]
+                                if parsed.failing_line_number is not None:
+                                    attributes["sandbox.failing_line_number"] = (
+                                        parsed.failing_line_number
+                                    )
+                                if parsed.failing_line is not None:
+                                    attributes["sandbox.failing_line"] = parsed.failing_line
+                            result = _result(
+                                "execution_failed",
+                                f"沙箱以状态码 {exit_code} 退出。\n{text}",
+                                exit_code,
+                                attributes,
+                            )
                         else:
                             result = _result("ok", text, exit_code)
             except TimeoutError:
@@ -106,15 +143,40 @@ def build_docker_python_tool(image: str) -> FunctionTool:
     )
 
 
-def _result(status: str, content: str, exit_code: int | None = None) -> ToolResult:
-    return ToolResult(content, status != "ok", exit_code, {"sandbox.status": status})
+def _result(
+    status: str,
+    content: str,
+    exit_code: int | None = None,
+    attributes: Mapping[str, object] | None = None,
+) -> ToolResult:
+    merged: dict[str, object] = {"sandbox.status": status}
+    if status != "ok":
+        merged.update(_failure_attributes(status))
+    if attributes:
+        merged.update(attributes)
+    return ToolResult(content, status != "ok", exit_code, merged)
+
+
+def _failure_attributes(status: str) -> dict[str, object]:
+    return {
+        "failure.stage": "sandbox",
+        "failure.error_code": _SANDBOX_ERROR_CODES.get(status, "SANDBOX_FAILURE"),
+        "failure.side_effect_state": (
+            "uncertain" if status == "cleanup_failed" else "none"
+        ),
+        "failure.retryable": status == "docker_unavailable",
+    }
 
 
 def _cleanup_error(name: str) -> ToolResult:
     return ToolResult(
         f"无法确认沙箱 {name} 已移除；执行入口已停用，请检查 Docker。",
         is_error=True,
-        attributes={"sandbox.status": "cleanup_failed", "tool.side_effect_uncertain": True},
+        attributes={
+            "sandbox.status": "cleanup_failed",
+            "tool.side_effect_uncertain": True,
+            **_failure_attributes("cleanup_failed"),
+        },
     )
 
 

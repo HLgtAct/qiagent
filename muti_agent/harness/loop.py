@@ -16,9 +16,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from ..core.errors import classify_exception
 from ..core.llm import LLMProvider, LLMResponse
 from ..core.models import ChatMessage, ToolCall, ToolSpec, Usage, new_id
 from ..core.ports import Tracer
+from observability.failures import (
+    FailureRecord,
+    StackFrame,
+    arguments_reference,
+    exception_stack_frames,
+    get_default_failure_recorder,
+)
 from .events import EventSink, HarnessEvent, HarnessEventType
 from .tools import (
     FunctionToolExecutor,
@@ -28,6 +36,8 @@ from .tools import (
 )
 
 logger = logging.getLogger(__name__)
+
+_NULL_SPAN_IDS = {"", "null", "noop"}
 
 HarnessStatus = Literal[
     "completed",
@@ -482,6 +492,11 @@ class AgentHarness:
                 self._loop(state), timeout=self.limits.run_timeout_sec
             )
         except TimeoutError:
+            self._record_run_failure(
+                state, error_code="RUN_TIMEOUT", exception_type="TimeoutError",
+                message=f"运行超过 {self.limits.run_timeout_sec}s 时限。",
+                retryable=False, frames=[],
+            )
             return await self._finish(
                 state,
                 "timeout",
@@ -504,6 +519,14 @@ class AgentHarness:
                 pass
             raise
         except Exception as exc:
+            decision = classify_exception(exc)
+            self._record_run_failure(
+                state, error_code="RUN_EXCEPTION",
+                exception_type=type(exc).__name__, message=str(exc),
+                retryable=decision.retryable,
+                frames=exception_stack_frames(exc),
+                attributes={"error.kind": decision.kind.value, "error.reason": decision.reason},
+            )
             return await self._finish(
                 state,
                 "failed",
@@ -614,6 +637,7 @@ class AgentHarness:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        self._record_llm_failure(state, llm_span, exc)
                         llm_span.set_status(
                             "ERROR",
                             f"{type(exc).__name__}: {str(exc)[:200]}",
@@ -846,10 +870,13 @@ class AgentHarness:
             )
             result: HarnessToolResult
             tool_status = "OK"
+            failure_exc: BaseException | None = None
+            unknown_tool = False
             if self.tools is None:
                 result = self._unknown_tool(call.name)
                 tool_span.set_attribute("tool.unknown", True)
                 tool_status = "ERROR"
+                unknown_tool = True
             else:
                 try:
                     outcome = await asyncio.wait_for(
@@ -868,7 +895,9 @@ class AgentHarness:
                     result = self._unknown_tool(call.name)
                     tool_span.set_attribute("tool.unknown", True)
                     tool_status = "ERROR"
-                except TimeoutError:
+                    unknown_tool = True
+                except TimeoutError as exc:
+                    failure_exc = exc
                     result = HarnessToolResult(
                         content=(
                             f"工具 {call.name} 超时 "
@@ -878,6 +907,7 @@ class AgentHarness:
                     )
                     tool_status = "TIMEOUT"
                 except Exception as exc:
+                    failure_exc = exc
                     result = HarnessToolResult(
                         content=(
                             f"工具 {call.name} 执行失败："
@@ -907,6 +937,11 @@ class AgentHarness:
                 tool_status = "ERROR"
             if tool_status != "OK":
                 tool_span.set_status(tool_status, result.content[:200])
+            if result.is_error or tool_status != "OK":
+                self._record_tool_failure(
+                    state, call, tool_span, tool_status, result,
+                    failure_exc, unknown_tool,
+                )
 
             await self._emit(
                 "tool_end",
@@ -926,6 +961,161 @@ class AgentHarness:
                 ),
                 result=result,
             )
+
+    def _record_tool_failure(
+        self,
+        state: _RunState,
+        call: ToolCall,
+        tool_span: Any,
+        tool_status: str,
+        result: HarnessToolResult,
+        exc: BaseException | None,
+        unknown_tool: bool,
+    ) -> None:
+        attributes = dict(result.attributes or {})
+        raw_meta = getattr(exc, "failure_metadata", None) if exc is not None else None
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+
+        explicit_code = (
+            attributes.get("failure.error_code") or meta.get("error_code")
+        )
+        if explicit_code:
+            error_code = str(explicit_code)
+        elif unknown_tool:
+            error_code = "UNKNOWN_TOOL"
+        elif tool_status == "TIMEOUT":
+            error_code = "TOOL_TIMEOUT"
+        elif exc is not None:
+            error_code = "TOOL_EXCEPTION"
+        else:
+            error_code = "TOOL_ERROR"
+
+        frames: list[StackFrame] = []
+        raw_frames = attributes.get("failure.stack_frames")
+        if isinstance(raw_frames, list):
+            for item in raw_frames[:20]:
+                if not isinstance(item, Mapping) or not isinstance(item.get("file"), str):
+                    continue
+                try:
+                    line = int(item.get("line") or 0)
+                except (TypeError, ValueError):
+                    line = 0
+                frames.append(StackFrame(
+                    file=item["file"],
+                    line=line,
+                    function=str(item.get("function") or ""),
+                ))
+        if not frames and exc is not None:
+            frames = exception_stack_frames(exc)
+
+        decision = classify_exception(exc) if exc is not None else None
+        raw_retryable = attributes.get(
+            "failure.retryable", meta.get("retryable")
+        )
+        if isinstance(raw_retryable, bool):
+            retryable = raw_retryable
+        elif decision is not None:
+            retryable = decision.retryable
+        else:
+            retryable = False
+
+        side_effect_state = (
+            attributes.get("failure.side_effect_state")
+            or meta.get("side_effect_state")
+        )
+        if attributes.get("tool.side_effect_uncertain"):
+            side_effect_state = "uncertain"
+        if side_effect_state not in ("none", "committed", "uncertain"):
+            side_effect_state = None
+
+        exception_type = (
+            attributes.get("failure.exception_type")
+            or meta.get("exception_type")
+            or (type(exc).__name__ if exc is not None else None)
+        )
+        message = (
+            attributes.get("failure.message")
+            or meta.get("message")
+            or result.content
+        )
+        span_id = _span_id_of(tool_span)
+        record_attributes: dict[str, Any] = {}
+        if decision is not None:
+            record_attributes["error.kind"] = decision.kind.value
+            record_attributes["error.reason"] = decision.reason
+        record = FailureRecord(
+            trace_id=state.trace_id,
+            run_id=state.run_id,
+            span_id=span_id,
+            stage=str(attributes.get("failure.stage") or meta.get("stage") or "tool"),
+            tool_name=call.name,
+            agent_name=meta.get("agent_name"),
+            error_code=error_code,
+            exception_type=str(exception_type) if exception_type else None,
+            message=str(message),
+            stack_frames=frames,
+            retryable=retryable,
+            side_effect_state=side_effect_state,
+            input_ref=arguments_reference(call.arguments),
+            evidence_refs=[span_id] if span_id else [],
+            attributes=record_attributes,
+        )
+        self._submit_failure(record)
+
+    def _record_llm_failure(self, state: _RunState, llm_span: Any, exc: BaseException) -> None:
+        decision = classify_exception(exc)
+        span_id = _span_id_of(llm_span)
+        record = FailureRecord(
+            trace_id=state.trace_id,
+            run_id=state.run_id,
+            span_id=span_id,
+            stage="llm",
+            error_code="LLM_CALL_FAILED",
+            exception_type=type(exc).__name__,
+            message=str(exc),
+            stack_frames=exception_stack_frames(exc),
+            retryable=decision.retryable,
+            evidence_refs=[span_id] if span_id else [],
+            attributes={
+                "error.kind": decision.kind.value,
+                "error.reason": decision.reason,
+            },
+        )
+        self._submit_failure(record)
+
+    def _record_run_failure(
+        self,
+        state: _RunState,
+        *,
+        error_code: str,
+        exception_type: str | None,
+        message: str,
+        retryable: bool,
+        frames: list[StackFrame],
+        attributes: Mapping[str, Any] | None = None,
+    ) -> None:
+        span_id = _span_id_of(state.run_span) if state.run_span is not None else None
+        record = FailureRecord(
+            trace_id=state.trace_id,
+            run_id=state.run_id,
+            span_id=span_id,
+            stage="run",
+            error_code=error_code,
+            exception_type=exception_type,
+            message=message,
+            stack_frames=frames,
+            retryable=retryable,
+            evidence_refs=[span_id] if span_id else [],
+            attributes=dict(attributes or {}),
+        )
+        self._submit_failure(record)
+
+    @staticmethod
+    def _submit_failure(record: FailureRecord) -> None:
+        try:
+            get_default_failure_recorder().record(record)
+        except Exception:
+            logger.exception("failed to record failure %s", record.error_code)
 
     def _tool_specs(self) -> list[ToolSpec]:
         if self.tools is None:
@@ -1006,6 +1196,13 @@ async def _maybe_await(value):
     if inspect.isawaitable(value):
         return await value
     return value
+
+
+def _span_id_of(span: Any) -> str | None:
+    value = getattr(span, "span_id", None)
+    if isinstance(value, str) and value not in _NULL_SPAN_IDS:
+        return value
+    return None
 
 
 class _NullSpan:
